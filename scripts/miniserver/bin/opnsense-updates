@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Check OPNsense for firmware updates through its API and print one line.
+
+Used by homelab-weekly and, later, by the maintenance script (0.8, level 2).
+The API user has only the "System: Firmware" privilege; its key lives in
+/etc/homelab/opnsense-update.env (OPN_KEY, OPN_SECRET), never in arguments.
+
+Exit codes: 0 = up to date, 2 = updates available, 1 = check failed.
+"""
+import base64
+import json
+import os
+import ssl
+import sys
+import time
+import urllib.request
+
+ENV_FILE = os.environ.get("OPNSENSE_UPDATE_ENV", "/etc/homelab/opnsense-update.env")
+API = os.environ.get("OPNSENSE_API", "https://10.99.0.1") + "/api/core/firmware"
+WAIT = 120  # max seconds for the background check
+
+
+def load_env(path):
+    values = {}
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                key, value = line.split("=", 1)
+                values[key.strip()] = value.strip().strip('"')
+    return values
+
+
+def main():
+    try:
+        env = load_env(ENV_FILE)
+        cred = f"{env['OPN_KEY']}:{env['OPN_SECRET']}".encode()
+    except (OSError, KeyError) as e:
+        print(f"OPNsense: credenziali API non leggibili ({type(e).__name__})")
+        return 1
+    auth = "Basic " + base64.b64encode(cred).decode()
+
+    # Self-signed certificate on the isolated MGMT bridge (same as curl -k).
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+
+    state = {"endpoint": ""}
+
+    def call(endpoint, post=False):
+        state["endpoint"] = endpoint
+        headers = {"Authorization": auth}
+        if post:  # JSON content type only with a body: a GET with it gets HTTP 400
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(
+            f"{API}/{endpoint}",
+            data=b"{}" if post else None,
+            method="POST" if post else "GET",
+            headers=headers,
+        )
+        with urllib.request.urlopen(req, context=ctx, timeout=30) as r:
+            return json.load(r)
+
+    try:
+        call("check", post=True)
+        deadline = time.monotonic() + WAIT
+        time.sleep(3)  # let the background check start before polling
+        while call("upgradestatus").get("status") != "done":
+            if time.monotonic() > deadline:
+                print(f"OPNsense: controllo aggiornamenti non finito entro {WAIT} s")
+                return 1
+            time.sleep(3)
+        st = call("status")
+    except Exception as e:  # network error, HTTP 401/403, invalid JSON
+        detail = getattr(e, "code", None) or type(e).__name__
+        print(f"OPNsense: controllo aggiornamenti non riuscito ({detail} su {state['endpoint']})")
+        return 1
+
+    cur = st.get("product_version", "?")
+    if st.get("connection") != "ok" or st.get("repository") != "ok":
+        print(f"OPNsense {cur}: mirror non raggiungibile "
+              f"(connection {st.get('connection')}, repository {st.get('repository')})")
+        return 1
+
+    status = st.get("status")
+    major = st.get("upgrade_major_version") or ""
+    if status == "none" and not major:
+        print(f"OPNsense {cur}: nessun aggiornamento")
+        return 0
+    if status not in ("none", "update", "upgrade"):
+        print(f"OPNsense {cur}: stato inatteso '{status}': {st.get('status_msg', '')[:150]}")
+        return 1
+
+    parts = []
+    if status in ("update", "upgrade"):
+        pkgs = st.get("all_packages") or {}
+        new = (pkgs.get("opnsense") or pkgs.get("base") or {}).get("new")
+        line = f"OPNsense {cur}" + (f" → {new}" if new else "") + f": {len(pkgs)} pacchetti"
+        if st.get("needs_reboot") == "1":
+            line += ", serve un riavvio"
+        parts.append(line)
+    else:
+        parts.append(f"OPNsense {cur}: nessun aggiornamento minore")
+    if major:
+        parts.append(f"versione maggiore disponibile: {major} (sempre a mano)")
+    print("; ".join(parts))
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
