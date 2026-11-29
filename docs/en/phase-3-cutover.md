@@ -1,8 +1,8 @@
 # Phase 3 – Cut-over: OPNsense becomes the home router
 
-*24–25 October 2026 · [Versione italiana](../it/phase-3-cutover.md)*
+*24–25 October 2026, restore test 9 November 2026 · [Versione italiana](../it/phase-3-cutover.md)*
 
-**TL;DR** – The fibre line moved from the old router to OPNsense in one afternoon, one unknown at a time, with the old router left untouched as the way back. Everything was then verified (DHCP, DNS, MTU, Wi-Fi, a full reboot), the router got real gateway monitoring and Telegram alerts through a least-privilege API user, and its configuration was backed up encrypted.
+**TL;DR** – The fibre line moved from the old router to OPNsense in one afternoon, one unknown at a time, with the old router left untouched as the way back. Everything was then verified (DHCP, DNS, MTU, Wi-Fi, a full reboot), the router got real gateway monitoring and Telegram alerts through a least-privilege API user, and its configuration was backed up encrypted. Two weeks later the router VM was restored in place from a fresh backup: the house was offline for under two minutes.
 
 ## Final layout
 
@@ -69,11 +69,34 @@ flowchart LR
 - **Backups:** OPNsense configuration exported **encrypted**, and the old unencrypted lab export, with the PPPoE credentials in clear, deleted; access-point configuration exported; a *protected* VM backup as a fixed restore point; a second copy of these files on the host's backup disk, verified with SHA-256.
 - **Runbook** extended to the router: no internet, DNS only, DHCP, PPPoE, broken configuration, VM restore, VM lost with no usable backup, access point reset. After a reset it would come back as a router with DHCP on `.1`, OPNsense's address: unplug it first.
 
+## In-place restore test (9 November 2026)
+
+Phase 2 had restored the router VM only to a copy that was never started, because the two passed-through NICs cannot serve two VMs. The real test is replacing the live router with its backup, which takes the whole house offline, so I did it on purpose, at a chosen time, with every command and every fallback written down beforehand: during the outage there is no internet to look anything up.
+
+1. **A fresh backup**, taken with the VM running like the nightly job (730 MB, 10 s), checked with `zstd -t` and with its notes set. Not the protected backup: it predates an OPNsense update and would have rolled the router back a version.
+2. **The VM configuration saved** to a file, to compare after the restore.
+3. **One command** on the host: clean shutdown, `qmrestore --force 1`, start, `diff` of the configuration, with `set -e` so a failed shutdown would stop everything before touching the disks.
+4. **One check loop** on the workstation: wait for internet, then ping, a blocked and an allowed domain through the router's DNS, and HTTPS.
+
+| | Time |
+|---|---|
+| Router shut down | 22:44:21 |
+| VM restored and started | 22:44:46 (restore about 20 s) |
+| Internet back on the workstation | about 22:46 |
+
+The configuration differed only in `vmgenid`, regenerated on restore; passthrough mappings, autostart order and the serial console were identical. DNS filtering, DHCP leases and the PPPoE session came back by themselves, because they all live on the VM's disk. The SSH session to the host never dropped: management really is outside the router's path.
+
+**What I learned:**
+
+- **`qmrestore --force` deletes the old disks before writing the new ones.** With a corrupted archive there would be no VM left, so the runbook now says: check the archive first, and keep a second backup to fall back on.
+- **The backup does not freeze the filesystem** (no guest agent in OPNsense): it is the equivalent of pulling the power. The restore proves that is enough for this VM.
+- **The outage alert under-reported the outage**: Telegram said 1 min 4 s, the real outage was about 1 min 45 s. The journal shows why: the start is recorded at the first failed check, up to a minute late, and recovery is declared when OPNsense reports its WAN up, which may be before the LAN is forwarding again. The fix is planned in `opnsense-check`: report the start as a range and confirm recovery from the host's own internet access.
+
 ## Still open
 
-- **In-place restore of the router VM** from the protected backup: tested in Phase 2 on a copy, not yet in place, because it takes the whole house offline for a few minutes.
-- **IPv6** (own phase), **DNS filtering** (Phase 4), **VPN** (Phase 5). The public IP is dynamic: DDNS comes with the VPN.
+- **Alert durations**: the `opnsense-check` fix described above.
+- **IPv6** (own phase) and **VPN** (Phase 5): the public IP is dynamic, so DDNS comes with the VPN. DNS filtering is done: [Phase 4](phase-4-dns-filter.md).
 
 ## Skills
 
-Change management and rollback planning · PPPoE over VLAN · DHCP and addressing on a live network · network troubleshooting (TTL, ARP, MTU) · monitoring and least-privilege API access
+Change management and rollback planning · disaster-recovery testing · PPPoE over VLAN · DHCP and addressing on a live network · network troubleshooting (TTL, ARP, MTU) · monitoring and least-privilege API access

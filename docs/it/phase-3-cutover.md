@@ -1,8 +1,8 @@
 # Fase 3 – Il passaggio: OPNsense diventa il router di casa
 
-*24–25 ottobre 2026 · [English version](../en/phase-3-cutover.md)*
+*24–25 ottobre 2026, prova di ripristino 9 novembre 2026 · [English version](../en/phase-3-cutover.md)*
 
-**In breve** – La linea in fibra è passata dal vecchio router a OPNsense in un pomeriggio, un'incognita alla volta, lasciando intatto il vecchio router come via di ritorno. Poi è stato verificato tutto (DHCP, DNS, MTU, Wi-Fi, un riavvio completo), il router ha avuto un vero monitoraggio del gateway e avvisi su Telegram tramite un utente API con privilegi minimi, e la sua configurazione è stata salvata cifrata.
+**In breve** – La linea in fibra è passata dal vecchio router a OPNsense in un pomeriggio, un'incognita alla volta, lasciando intatto il vecchio router come via di ritorno. Poi è stato verificato tutto (DHCP, DNS, MTU, Wi-Fi, un riavvio completo), il router ha avuto un vero monitoraggio del gateway e avvisi su Telegram tramite un utente API con privilegi minimi, e la sua configurazione è stata salvata cifrata. Due settimane dopo la VM del router è stata ripristinata sul posto da un backup appena fatto: la casa è rimasta senza internet per meno di due minuti.
 
 ## Schema finale
 
@@ -69,11 +69,34 @@ flowchart LR
 - **Backup:** configurazione di OPNsense esportata **cifrata**, e cancellato il vecchio export di laboratorio non cifrato, con le credenziali PPPoE in chiaro; configurazione dell'access point esportata; un backup della VM *protetto* come punto di ripristino fisso; una seconda copia di questi file sul disco dei backup dell'host, verificata con SHA-256.
 - **Procedura di emergenza** estesa al router: niente internet, solo DNS, DHCP, PPPoE, configurazione rotta, ripristino della VM, VM persa senza backup utilizzabile, reset dell'access point. Dopo un reset tornerebbe router con DHCP su `.1`, l'indirizzo di OPNsense: va scollegato prima.
 
+## Prova di ripristino sul posto (9 novembre 2026)
+
+Nella Fase 2 la VM del router era stata ripristinata solo su una copia mai avviata, perché le due schede di rete passate alla VM non possono servire due VM insieme. La prova vera è sostituire il router in funzione con il suo backup, e questo lascia tutta la casa senza internet: l'ho fatta apposta, in un momento scelto, con tutti i comandi e tutte le alternative scritti prima, perché durante l'interruzione non c'è internet per cercare niente.
+
+1. **Un backup nuovo**, fatto a VM accesa come quello notturno (730 MB, 10 s), controllato con `zstd -t` e con le note impostate. Non quello protetto: è di prima di un aggiornamento di OPNsense e avrebbe riportato il router a una versione precedente.
+2. **La configurazione della VM salvata** su un file, da confrontare dopo il ripristino.
+3. **Un solo comando** sull'host: spegnimento pulito, `qmrestore --force 1`, avvio, `diff` della configurazione, con `set -e` perché uno spegnimento non riuscito fermasse tutto prima di toccare i dischi.
+4. **Un solo ciclo di verifica** sulla postazione: attesa di internet, poi ping, un dominio bloccato e uno consentito attraverso il DNS del router, e HTTPS.
+
+| | Ora |
+|---|---|
+| Router spento | 22:44:21 |
+| VM ripristinata e avviata | 22:44:46 (ripristino circa 20 s) |
+| Internet di nuovo sulla postazione | circa 22:46 |
+
+La configurazione è cambiata solo in `vmgenid`, rigenerato al ripristino; mapping delle schede passate alla VM, ordine di avvio e console seriale sono identici. Filtro DNS, lease DHCP e sessione PPPoE sono tornati da soli, perché stanno tutti nel disco della VM. La sessione SSH verso l'host non è mai caduta: la gestione è davvero fuori dal percorso del router.
+
+**Cosa ho imparato:**
+
+- **`qmrestore --force` cancella i dischi vecchi prima di scrivere quelli nuovi.** Con un archivio rovinato non resterebbe nessuna VM, quindi ora la procedura di emergenza dice: controllare prima l'archivio e tenere un secondo backup di riserva.
+- **Il backup non congela il filesystem** (OPNsense non ha il guest agent): equivale a staccare la corrente. Il ripristino dimostra che per questa VM basta.
+- **L'avviso di interruzione ha sottostimato l'interruzione**: Telegram diceva 1 min 4 s, quella vera è stata di circa 1 min 45 s. Il journal spiega perché: l'inizio viene registrato al primo controllo fallito, fino a un minuto dopo, e il rientro viene dichiarato quando OPNsense dice che la WAN è su, che può essere prima che la LAN torni a inoltrare il traffico. La correzione è prevista in `opnsense-check`: riportare l'inizio come intervallo e confermare il rientro dall'accesso a internet dell'host stesso.
+
 ## Ancora aperto
 
-- **Ripristino sul posto della VM router** dal backup protetto: provato nella Fase 2 su una copia, non ancora sul posto, perché lascia tutta la casa senza internet per qualche minuto.
-- **IPv6** (fase dedicata), **filtro DNS** (Fase 4), **VPN** (Fase 5). L'IP pubblico è dinamico: il DDNS arriverà con la VPN.
+- **Durata negli avvisi**: la correzione di `opnsense-check` descritta sopra.
+- **IPv6** (fase dedicata) e **VPN** (Fase 5): l'IP pubblico è dinamico, quindi il DDNS arriverà con la VPN. Il filtro DNS è fatto: [Fase 4](phase-4-dns-filter.md).
 
 ## Competenze
 
-Gestione delle modifiche e piani di rientro · PPPoE su VLAN · DHCP e indirizzamento su una rete in uso · troubleshooting di rete (TTL, ARP, MTU) · monitoraggio e accesso API con privilegi minimi
+Gestione delle modifiche e piani di rientro · prove di disaster recovery · PPPoE su VLAN · DHCP e indirizzamento su una rete in uso · troubleshooting di rete (TTL, ARP, MTU) · monitoraggio e accesso API con privilegi minimi

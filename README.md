@@ -61,7 +61,7 @@ The order is deliberate: first a host that can be managed and recovered, then th
 | Skill | Where it shows |
 |---|---|
 | Linux and SSH hardening | [Phase 0](docs/en/phase-0-headless-proxmox.md) |
-| Backup, restore and recovery testing | [Phase 1](docs/en/phase-1-backups.md), [Phase 2](docs/en/phase-2-opnsense-lab.md) |
+| Backup, restore and recovery testing | [Phase 1](docs/en/phase-1-backups.md), [Phase 2](docs/en/phase-2-opnsense-lab.md), [Phase 3](docs/en/phase-3-cutover.md) |
 | Firewall and network design: PPPoE, VLAN, DHCP, DNS | [Phase 2](docs/en/phase-2-opnsense-lab.md), [Phase 3](docs/en/phase-3-cutover.md), [Phase 4](docs/en/phase-4-dns-filter.md) |
 | Virtualization and PCI passthrough | [Phase 2](docs/en/phase-2-opnsense-lab.md) |
 | Network troubleshooting: TTL, ARP, MTU, DHCP | [Phase 3](docs/en/phase-3-cutover.md) |

@@ -61,7 +61,7 @@ L'ordine è voluto: prima un host gestibile e recuperabile, poi la rete, poi i s
 | Competenza | Dove si vede |
 |---|---|
 | Hardening di Linux e SSH | [Fase 0](docs/it/phase-0-headless-proxmox.md) |
-| Backup, ripristino e prove di recupero | [Fase 1](docs/it/phase-1-backups.md), [Fase 2](docs/it/phase-2-opnsense-lab.md) |
+| Backup, ripristino e prove di recupero | [Fase 1](docs/it/phase-1-backups.md), [Fase 2](docs/it/phase-2-opnsense-lab.md), [Fase 3](docs/it/phase-3-cutover.md) |
 | Progettazione di firewall e rete: PPPoE, VLAN, DHCP, DNS | [Fase 2](docs/it/phase-2-opnsense-lab.md), [Fase 3](docs/it/phase-3-cutover.md), [Fase 4](docs/it/phase-4-dns-filter.md) |
 | Virtualizzazione e passthrough PCI | [Fase 2](docs/it/phase-2-opnsense-lab.md) |
 | Troubleshooting di rete: TTL, ARP, MTU, DHCP | [Fase 3](docs/it/phase-3-cutover.md) |
