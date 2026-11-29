@@ -1,6 +1,6 @@
 # Fase 4 – Filtro DNS per tutta la rete
 
-*1–4 novembre 2026 · [English version](../en/phase-4-dns-filter.md)*
+*1–4 novembre 2026, seguito 9–23 novembre 2026 · [English version](../en/phase-4-dns-filter.md)*
 
 **In breve** – Pubblicità, tracker e domini malevoli noti ora sono bloccati per tutti i dispositivi di casa, compresi telefoni e app dove non si può installare un adblock, usando il resolver DNS che già gira sul router. I dispositivi non possono più aggirarlo: il DNS in chiaro mandato a server esterni viene dirottato senza che se ne accorgano sul filtro, e il DNS su TLS viene rifiutato. Strada facendo: un servizio di serie inutilizzato spento, una rete pubblicitaria ostinata rintracciata nei log del resolver e bloccata dal dominio padre, e una lezione sulla cache del DNS.
 
@@ -61,13 +61,22 @@ Tre candidati: Pi-hole in un container, AdGuard Home, oppure le blocklist integr
 - Una pagina di test per adblock, con l'adblock del browser spento: servizi esterni di analisi e pubblicità bloccati, banner serviti dal dominio della pagina stessa no, come ci si aspetta da un filtro DNS.
 - Telefoni col DNS privato su "automatico" funzionanti in Wi-Fi; aggiornamento notturno con esito OK; tutte le prove ripetute dopo l'aggiornamento di OPNsense a 26.7.8.
 
+## Seguito (9–23 novembre 2026)
+
+**Chi prova ad aggirare il filtro.** Dopo tre settimane ho letto i log delle due regole anti-aggiramento, raggruppati per dispositivo e destinazione con `awk` sul log del firewall, quindi senza nomi di dominio e senza navigazione: solo chi ha provato a usare quale server DNS esterno. Ogni query dirottata compare due volte, prima e dopo la traduzione dell'indirizzo, quindi i tentativi veri sono la metà delle righe. Risultati: l'access point ogni tanto ripiega su un resolver pubblico, i telefoni continuano per un attimo a interrogare il DNS dell'operatore mobile dopo essere passati al Wi-Fi, e la postazione compare solo per le mie prove. Nessun DNS su TLS da nessun telefono. Tutto è stato dirottato e filtrato, quindi nessuna azione: è la regola di dirottamento che fa il suo lavoro.
+
+**Una nota sbagliata.** Questa write-up diceva che il browser della postazione aveva il DNS su HTTPS disattivato. Controllando il profilo (`network.trr.mode`) risultava ancora su "predefinito", che in Italia oggi equivale a spento ma potrebbe cambiare con una versione futura. Ora è disattivato esplicitamente (`5`). Lezione: verificare l'impostazione, non il ricordo di averla cambiata.
+
+**Una lista di threat intelligence.** Dopo cinque giorni senza problemi la lista PRO è diventata definitiva, e il feed di threat intelligence (versione media) è stato aggiunto nella stessa policy: liste diverse si possono sommare, i livelli della stessa lista no. Costo misurato: la lista elaborata è passata da 22 a 55 MB e Unbound da circa 219 a circa 523 MB di memoria. Oggi la VM del router ha spazio, ma Suricata girerà nella stessa VM, quindi prima della Fase 9 passa a 6 GB.
+
+**L'aggiornamento notturno, controllato su tre settimane**: 22 esecuzioni su 22 finite con `returned OK`. Gli aggiornamenti partiti dall'*Apply* della GUI registrano l'inizio ma non l'esito, e questo spiegava una riga OK "mancante".
+
 ## Ancora aperto
 
 - **DNS su HTTPS** non bloccato: sembra normale traffico HTTPS, e la lista disponibile per bloccarlo bloccherebbe anche le VPN. Il browser della postazione lo ha disattivato. Un dispositivo che lo usa apposta, o un malware, è un rischio accettato a questo livello e riguarda la threat intelligence e Suricata (Fase 9).
-- Cosa succede se il download di una lista fallisce (resta la lista vecchia o nessuna): da leggere nel log di configd quando capiterà.
-- Rileggere dopo qualche giorno i log del dirottamento e del DoT: quali dispositivi provano a usare un DNS proprio.
-- Un avviso sui picchi di query bloccate richiede le statistiche, ora spente per privacy: da ripensare.
+- Cosa succede se il download di una lista fallisce (resta la lista vecchia o nessuna): nessun errore finora, da leggere nel log di configd quando capiterà.
+- L'avviso utile non è "tanta pubblicità bloccata" ma "un dispositivo ha contattato un dominio malevolo": passa a Suricata e al SIEM (Fasi 9–10), con conservazione dei log limitata.
 
 ## Competenze
 
-Sicurezza del DNS: filtro e prevenzione dell'aggiramento del resolver · troubleshooting basato sui log · progettazione di regole NAT e firewall (dirottare o bloccare, ordine delle regole) · revisione della superficie d'attacco dei servizi in ascolto · accettazione e documentazione del rischio · monitoraggio attento alla privacy
+Sicurezza del DNS: filtro e prevenzione dell'aggiramento del resolver · troubleshooting basato sui log · progettazione di regole NAT e firewall (dirottare o bloccare, ordine delle regole) · revisione della superficie d'attacco dei servizi in ascolto · accettazione e documentazione del rischio · monitoraggio attento alla privacy · feed di threat intelligence e pianificazione delle risorse

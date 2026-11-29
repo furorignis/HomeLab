@@ -1,6 +1,6 @@
 # Phase 4 – DNS filtering for the whole network
 
-*1–4 November 2026 · [Versione italiana](../it/phase-4-dns-filter.md)*
+*1–4 November 2026, follow-up 9–23 November 2026 · [Versione italiana](../it/phase-4-dns-filter.md)*
 
 **TL;DR** – Ads, trackers and known malicious domains are now blocked for every device in the house, including phones and apps where no ad blocker can be installed, using the DNS resolver already running on the router. Devices can no longer get around it: plain DNS sent to outside servers is quietly redirected to the filter, and DNS over TLS is refused. Along the way: an unused default service switched off, a stubborn ad network traced through the resolver logs and blocked by its parent domain, and a lesson about DNS caching.
 
@@ -61,13 +61,22 @@ Three candidates: Pi-hole in a container, AdGuard Home, or the blocklists built 
 - An ad-blocker test page with the browser's blocker off: external analytics and ad services blocked, banners served from the page's own domain not, as expected for DNS.
 - Phones with private DNS on "automatic" keep working on Wi-Fi; the nightly update returns OK; all tests repeated after updating OPNsense to 26.7.8.
 
+## Follow-up (9–23 November 2026)
+
+**Who tries to get around the filter.** After three weeks I read the logs of the two bypass rules, aggregated by device and destination with `awk` on the firewall log, so no domain names and no browsing: only who tried to use which outside DNS server. Every redirected query is logged twice, before and after the address translation, so real attempts are half the lines. Findings: the access point falls back to a public resolver now and then, phones keep querying their mobile carrier's DNS for a moment after joining Wi-Fi, and the workstation appears only for my own tests. No DNS over TLS from any phone. Everything was redirected and filtered, so no action was needed: this is the redirect rule doing its job.
+
+**A note that was wrong.** This write-up said the workstation's browser had DNS over HTTPS switched off. Checking its profile (`network.trr.mode`) showed it was still on "default", which happens to be off in Italy but could change with a future release. It is now explicitly off (`5`). Lesson: verify the setting, not the memory of having changed it.
+
+**A threat-intelligence list.** After five days without problems the PRO list became permanent, and the threat-intelligence feed (medium size) was added to the same policy: different lists can be combined, levels of the same list cannot. Measured cost: the processed list grew from 22 to 55 MB and Unbound from about 219 to about 523 MB of memory. The router VM has room today, but Suricata will run in the same VM, so it gets 6 GB before Phase 9.
+
+**The nightly update, checked over three weeks**: 22 runs out of 22 ended with `returned OK`. Updates started from the GUI's *Apply* log the start but not the result, which explained a "missing" OK line.
+
 ## Still open
 
 - **DNS over HTTPS** is not blocked: it looks like any other HTTPS traffic, and the available bypass list would also block VPNs. The workstation's browser has it switched off. A device using it on purpose, or malware, is an accepted risk at this layer and belongs to threat intelligence and Suricata (Phase 9).
-- What happens if a list download fails (old list kept, or none): to be read in the configd log when it happens.
-- Reviewing the redirect and DoT logs after a few days: which devices try to use their own DNS.
-- An alert on spikes of blocked queries needs the statistics, now off for privacy: to be rethought.
+- What happens if a list download fails (old list kept, or none): no failure yet, to be read in the configd log when it happens.
+- The useful alert is not "many ads blocked" but "a device contacted a malicious domain": it moves to Suricata and the SIEM (Phases 9–10), with limited log retention.
 
 ## Skills
 
-DNS security: filtering and resolver-bypass prevention · log-based troubleshooting · NAT and firewall rule design (redirect vs block, rule order) · attack-surface review of listening services · risk acceptance and documentation · privacy-aware monitoring
+DNS security: filtering and resolver-bypass prevention · log-based troubleshooting · NAT and firewall rule design (redirect vs block, rule order) · attack-surface review of listening services · risk acceptance and documentation · privacy-aware monitoring · threat-intelligence feeds and capacity planning
