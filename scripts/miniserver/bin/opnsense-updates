@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Check OPNsense for firmware updates through its API and print one line.
+"""Check OPNsense for firmware updates through its API.
 
-Used by homelab-weekly and, later, by the maintenance script (0.8, level 2).
-The API user has only the "System: Firmware" privilege; its key lives in
-/etc/homelab/opnsense-update.env (OPN_KEY, OPN_SECRET), never in arguments.
+Prints one line for humans (homelab-weekly) or, with --json, one JSON object
+for scripts (homelab-update). The API user has only the "System: Firmware"
+privilege; its key lives in /etc/homelab/opnsense-update.env (OPN_KEY,
+OPN_SECRET), never in arguments.
 
 Exit codes: 0 = up to date, 2 = updates available, 1 = check failed.
 """
@@ -31,20 +32,20 @@ def load_env(path):
     return values
 
 
-def main():
+def check():
+    """Run the firmware check and return a summary dict (see main)."""
     try:
         env = load_env(ENV_FILE)
         cred = f"{env['OPN_KEY']}:{env['OPN_SECRET']}".encode()
     except (OSError, KeyError) as e:
-        print(f"OPNsense: credenziali API non leggibili ({type(e).__name__})")
-        return 1
+        return {"result": "error",
+                "line": f"OPNsense: credenziali API non leggibili ({type(e).__name__})"}
     auth = "Basic " + base64.b64encode(cred).decode()
 
     # Self-signed certificate on the isolated MGMT bridge (same as curl -k).
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
-
     state = {"endpoint": ""}
 
     def call(endpoint, post=False):
@@ -67,44 +68,65 @@ def main():
         time.sleep(3)  # let the background check start before polling
         while call("upgradestatus").get("status") != "done":
             if time.monotonic() > deadline:
-                print(f"OPNsense: controllo aggiornamenti non finito entro {WAIT} s")
-                return 1
+                return {"result": "error",
+                        "line": f"OPNsense: controllo aggiornamenti non finito entro {WAIT} s"}
             time.sleep(3)
         st = call("status")
     except Exception as e:  # network error, HTTP 401/403, invalid JSON
         detail = getattr(e, "code", None) or type(e).__name__
-        print(f"OPNsense: controllo aggiornamenti non riuscito ({detail} su {state['endpoint']})")
-        return 1
+        return {"result": "error",
+                "line": f"OPNsense: controllo aggiornamenti non riuscito ({detail} su {state['endpoint']})"}
 
     cur = st.get("product_version", "?")
+    info = {
+        "current": cur,
+        "new": "",
+        "packages": 0,
+        "needs_reboot": False,
+        "major": st.get("upgrade_major_version") or "",
+        "major_needs_reboot": st.get("upgrade_needs_reboot") == "1",
+    }
     if st.get("connection") != "ok" or st.get("repository") != "ok":
-        print(f"OPNsense {cur}: mirror non raggiungibile "
-              f"(connection {st.get('connection')}, repository {st.get('repository')})")
-        return 1
+        return {**info, "result": "error",
+                "line": f"OPNsense {cur}: mirror non raggiungibile "
+                        f"(connection {st.get('connection')}, repository {st.get('repository')})"}
 
     status = st.get("status")
-    major = st.get("upgrade_major_version") or ""
-    if status == "none" and not major:
-        print(f"OPNsense {cur}: nessun aggiornamento")
-        return 0
     if status not in ("none", "update", "upgrade"):
-        print(f"OPNsense {cur}: stato inatteso '{status}': {st.get('status_msg', '')[:150]}")
-        return 1
+        return {**info, "result": "error",
+                "line": f"OPNsense {cur}: stato inatteso '{status}': {st.get('status_msg', '')[:150]}"}
+
+    if status == "none" and not info["major"]:
+        return {**info, "result": "none", "line": f"OPNsense {cur}: nessun aggiornamento"}
 
     parts = []
     if status in ("update", "upgrade"):
         pkgs = st.get("all_packages") or {}
-        new = (pkgs.get("opnsense") or pkgs.get("base") or {}).get("new")
-        line = f"OPNsense {cur}" + (f" → {new}" if new else "") + f": {len(pkgs)} pacchetti"
-        if st.get("needs_reboot") == "1":
+        info["new"] = (pkgs.get("opnsense") or pkgs.get("base") or {}).get("new") or ""
+        info["packages"] = len(pkgs)
+        info["needs_reboot"] = st.get("needs_reboot") == "1"
+        line = f"OPNsense {cur}" + (f" → {info['new']}" if info["new"] else "")
+        line += f": {info['packages']} pacchetti"
+        if info["needs_reboot"]:
             line += ", serve un riavvio"
         parts.append(line)
+        result = "update"
     else:
         parts.append(f"OPNsense {cur}: nessun aggiornamento minore")
-    if major:
-        parts.append(f"versione maggiore disponibile: {major} (sempre a mano)")
-    print("; ".join(parts))
-    return 2
+        result = "major"
+    if info["major"]:
+        parts.append(f"versione maggiore disponibile: {info['major']}")
+    return {**info, "result": result, "line": "; ".join(parts)}
+
+
+def main():
+    # result: none | update (minor available, maybe a major too) | major (only a major) | error
+    info = check()
+    if "--json" in sys.argv[1:]:
+        print(json.dumps(info, ensure_ascii=False))
+    else:
+        print(info["line"])
+    return {"none": 0, "update": 2, "major": 2}.get(info["result"], 1)
 
 
 if __name__ == "__main__":
