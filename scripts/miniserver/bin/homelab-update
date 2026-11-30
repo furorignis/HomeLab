@@ -6,7 +6,8 @@
 #   homelab-update --dry-run  checks and plan only, nothing changed
 #   homelab-update --yes      run without the confirmation (systemd-run, timer)
 #   homelab-update --verify   health check; sends the final report of a run
-#                             that ended with a reboot
+#                             that ended with a reboot (at boot:
+#                             homelab-update-verify.service)
 # Nothing is rolled back automatically: on a problem it stops, logs and reports.
 # Telegram messages in Italian, terminal and log in English.
 set -u -o pipefail
@@ -228,7 +229,7 @@ run_update() {
   if [[ $newest != "$(uname -r)" ]]; then
     printf 'START=%q\nOPN_FROM=%q\nOPN_TO=%q\nPKGS=%q\nARCHIVE=%q\n' \
       "$START" "$OPN_FROM" "$OPN_TO" "$PKGS" "$ARCHIVE" > "$PENDING"
-    tg "🔄 riavvio di Proxmox per il kernel $newest: internet giù circa 1 minuto. Al ritorno lancia homelab-update --verify."
+    tg "🔄 riavvio di Proxmox per il kernel $newest: internet giù circa 1 minuto. Al ritorno la verifica parte da sola."
     log "rebooting into $newest"; sync
     systemctl reboot
     exit 0
