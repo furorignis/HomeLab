@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Check OPNsense for firmware updates through its API.
+"""Check OPNsense for firmware updates through its API, or run one.
 
-Prints one line for humans (homelab-weekly) or, with --json, one JSON object
-for scripts (homelab-update). The API user has only the "System: Firmware"
-privilege; its key lives in /etc/homelab/opnsense-update.env (OPN_KEY,
-OPN_SECRET), never in arguments.
+  opnsense-updates                one line for humans (homelab-weekly)
+  opnsense-updates --json         one JSON object for scripts (homelab-update)
+  opnsense-updates --run update   install minor updates and follow them
+  opnsense-updates --run upgrade  major upgrade (homelab-update decides when)
 
-Exit codes: 0 = up to date, 2 = updates available, 1 = check failed.
+The API user has only the "System: Firmware" privilege; its key lives in
+/etc/homelab/opnsense-update.env (OPN_KEY, OPN_SECRET), never in arguments.
+
+Exit codes: check: 0 = up to date, 2 = updates available, 1 = check failed.
+            --run: 0 = finished without reboot, 3 = OPNsense is rebooting, 1 = failed.
 """
 import base64
 import json
@@ -18,7 +22,9 @@ import urllib.request
 
 ENV_FILE = os.environ.get("OPNSENSE_UPDATE_ENV", "/etc/homelab/opnsense-update.env")
 API = os.environ.get("OPNSENSE_API", "https://10.99.0.1") + "/api/core/firmware"
-WAIT = 120  # max seconds for the background check
+WAIT = 120        # max seconds for the background check
+RUN_WAIT = 3600   # max seconds for an update or upgrade
+START_WAIT = 120  # max seconds for an update to show up as running
 
 
 def load_env(path):
@@ -32,14 +38,13 @@ def load_env(path):
     return values
 
 
-def check():
-    """Run the firmware check and return a summary dict (see main)."""
+def client():
+    """Return (call, state): call(endpoint, post=False) talks to the firmware API."""
     try:
         env = load_env(ENV_FILE)
         cred = f"{env['OPN_KEY']}:{env['OPN_SECRET']}".encode()
     except (OSError, KeyError) as e:
-        return {"result": "error",
-                "line": f"OPNsense: credenziali API non leggibili ({type(e).__name__})"}
+        raise RuntimeError(f"credenziali API non leggibili ({type(e).__name__})") from e
     auth = "Basic " + base64.b64encode(cred).decode()
 
     # Self-signed certificate on the isolated MGMT bridge (same as curl -k).
@@ -62,6 +67,19 @@ def check():
         with urllib.request.urlopen(req, context=ctx, timeout=30) as r:
             return json.load(r)
 
+    return call, state
+
+
+def api_error(e, state):
+    return f"{getattr(e, 'code', None) or type(e).__name__} su {state['endpoint']}"
+
+
+def check():
+    """Run the firmware check and return a summary dict (see main)."""
+    try:
+        call, state = client()
+    except RuntimeError as e:
+        return {"result": "error", "line": f"OPNsense: {e}"}
     try:
         call("check", post=True)
         deadline = time.monotonic() + WAIT
@@ -73,9 +91,8 @@ def check():
             time.sleep(3)
         st = call("status")
     except Exception as e:  # network error, HTTP 401/403, invalid JSON
-        detail = getattr(e, "code", None) or type(e).__name__
         return {"result": "error",
-                "line": f"OPNsense: controllo aggiornamenti non riuscito ({detail} su {state['endpoint']})"}
+                "line": f"OPNsense: controllo aggiornamenti non riuscito ({api_error(e, state)})"}
 
     cur = st.get("product_version", "?")
     info = {
@@ -119,10 +136,63 @@ def check():
     return {**info, "result": result, "line": "; ".join(parts)}
 
 
+def run(action):
+    """Start a firmware update or upgrade and follow it until it ends."""
+    try:
+        call, state = client()
+    except RuntimeError as e:
+        return 1, f"OPNsense: {e}"
+    try:
+        reply = call(action, post=True)
+    except Exception as e:
+        return 1, f"OPNsense: {action} non avviato ({api_error(e, state)})"
+    if reply.get("status") != "ok":
+        return 1, f"OPNsense: {action} non avviato (risposta {reply.get('status')})"
+
+    started = time.monotonic()
+    running = False
+    errors = 0
+    log = ""
+    while time.monotonic() - started < RUN_WAIT:
+        time.sleep(5)
+        try:
+            st = call("upgradestatus")
+        except Exception:
+            # API gone: once the update has started, OPNsense is rebooting.
+            errors += 1
+            if running and errors >= 3:
+                return 3, f"OPNsense: {action} in corso e API sparita, riavvio"
+            if not running and errors >= 12:
+                return 1, f"OPNsense: API non raggiungibile durante {action}"
+            continue
+        errors = 0
+        status = st.get("status")
+        log = st.get("log") or log
+        if status == "running":
+            running = True
+        elif status == "done":
+            return 0, f"OPNsense: {action} finito senza riavvio"
+        elif status == "reboot":
+            return 3, f"OPNsense: {action} finito, riavvio in corso"
+        elif not running and time.monotonic() - started > START_WAIT:
+            # 'error' = empty log: normal right after the flush, not for minutes
+            return 1, f"OPNsense: {action} non partito entro {START_WAIT} s"
+    tail = "\n".join(log.strip().splitlines()[-10:])
+    return 1, f"OPNsense: {action} non finito entro {RUN_WAIT // 60} min\n{tail}"
+
+
 def main():
+    args = sys.argv[1:]
+    if args[:1] == ["--run"]:
+        if len(args) != 2 or args[1] not in ("update", "upgrade"):
+            print("usage: opnsense-updates --run update|upgrade")
+            return 1
+        code, text = run(args[1])
+        print(text)
+        return code
     # result: none | update (minor available, maybe a major too) | major (only a major) | error
     info = check()
-    if "--json" in sys.argv[1:]:
+    if "--json" in args:
         print(json.dumps(info, ensure_ascii=False))
     else:
         print(info["line"])
