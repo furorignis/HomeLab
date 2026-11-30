@@ -1,107 +1,270 @@
 #!/bin/bash
 # homelab-update: maintenance run for the miniserver (guide 0.8, level 2).
-# Order: pre-flight checks -> backup of VM 100 -> OPNsense -> Proxmox -> reboot if a new kernel.
-# Piece 1: only --dry-run exists (checks and plan, no changes).
+# Order: pre-flight checks -> protected backup of VM 100 -> OPNsense update
+# -> Proxmox full-upgrade -> reboot only for a new kernel.
+#   homelab-update            checks, plan, confirmation, run
+#   homelab-update --dry-run  checks and plan only, nothing changed
+#   homelab-update --yes      run without the confirmation (systemd-run, timer)
+#   homelab-update --verify   health check; sends the final report of a run
+#                             that ended with a reboot
+# Nothing is rolled back automatically: on a problem it stops, logs and reports.
+# Telegram messages in Italian, terminal and log in English.
 set -u -o pipefail
+umask 077  # logs and state readable by root only
 
 VMID=100
 STORAGE=hdd
 DUMP_DIR=/mnt/hdd/dump
 LOCK=/run/homelab-update.lock
+STATE_DIR=/var/lib/homelab-update
+PENDING=$STATE_DIR/verify-pending
+LOG_DIR=/var/log/homelab-update
+KEEP_PROTECTED=2   # backups protected by this script that stay protected
+MGMT_IP=10.99.0.1  # OPNsense on the isolated MGMT bridge
+NODE=$(hostname -s)
 
-usage() { echo "usage: homelab-update --dry-run"; exit 2; }
-DRY_RUN=0
+usage() { echo "usage: homelab-update [--dry-run | --verify | --yes]"; exit 2; }
+MODE=run; YES=0
 for a in "$@"; do
   case $a in
-    --dry-run) DRY_RUN=1 ;;
+    --dry-run) MODE=dry ;;
+    --verify)  MODE=verify ;;
+    --yes)     YES=1 ;;
     -h|--help) usage ;;
     *) echo "unknown option: $a"; usage ;;
   esac
 done
-if (( ! DRY_RUN )); then echo "only --dry-run is implemented for now: nothing done"; exit 2; fi
 [[ $EUID -eq 0 ]] || { echo "must run as root"; exit 1; }
 
 exec 9>"$LOCK"
 flock -n 9 || { echo "another homelab-update is running"; exit 1; }
 
-FAIL=0
-ok()   { printf '  [ok]   %s\n' "$*"; }
-bad()  { printf '  [FAIL] %s\n' "$*"; FAIL=1; }
-info() { printf '  [info] %s\n' "$*"; }
-
-echo "== pre-flight checks"
-st=$(qm status $VMID 2>/dev/null | awk '{print $2}')
-[[ $st == running ]] && ok "VM $VMID (OPNsense) running" || bad "VM $VMID (OPNsense) status: ${st:-unknown}"
-
-ping -c 2 -W 2 9.9.9.9 >/dev/null 2>&1 && ok "ping 9.9.9.9" || bad "no reply from 9.9.9.9"
-getent hosts deb.debian.org >/dev/null && ok "DNS resolves deb.debian.org" || bad "DNS does not resolve deb.debian.org"
-
-if [[ $(pvesm status --storage $STORAGE 2>/dev/null | awk 'NR==2 {print $3}') == active ]]; then
-  ok "storage $STORAGE active"
-  last=$(ls -1t "$DUMP_DIR"/vzdump-qemu-$VMID-*.vma.zst 2>/dev/null | head -n 1)
-  size=0; [[ -n $last ]] && size=$(stat -c %s "$last")
-  need=$(( size * 2 > 2 * 1024**3 ? size * 2 : 2 * 1024**3 ))
-  avail=$(df --output=avail -B1 "$DUMP_DIR" | tail -n 1)
-  if (( avail > need )); then ok "free on $STORAGE: $(( avail / 1024**3 )) GiB (need $(( need / 1024**2 )) MiB)"
-  else bad "free on $STORAGE: $(( avail / 1024**2 )) MiB, need $(( need / 1024**2 )) MiB"; fi
-else
-  bad "storage $STORAGE not active"
+install -d -m 700 "$STATE_DIR" "$LOG_DIR"
+LOG=""
+if [[ $MODE != dry ]]; then
+  LOG=$LOG_DIR/$(date +%F_%H%M%S)-$MODE.log
+  exec > >(tee -a "$LOG") 2>&1
 fi
 
-busy=$(pvesh get /nodes/"$(hostname -s)"/tasks --source active --output-format json 2>/dev/null | python3 -c '
-import json, sys
-print(" ".join(t["type"] for t in json.load(sys.stdin) if t.get("type") in ("vzdump", "qmrestore", "vzrestore")))
-') || busy="?"
-case $busy in
-  "")  ok "no backup or restore running" ;;
-  "?") bad "cannot read the task list (pvesh)" ;;
-  *)   bad "task running: $busy" ;;
-esac
+FAIL=0; PROBLEMS=()
+n_inst=0; n_sec=0; kern=""; REBOOT=0; ARCHIVE=""; TODO=()
+ok()   { printf '  [ok]   %s\n' "$*"; }
+bad()  { printf '  [FAIL] %s\n' "$*"; FAIL=1; PROBLEMS+=("$*"); }
+info() { printf '  [info] %s\n' "$*"; }
+log()  { printf '%s %s\n' "$(date +%T)" "$*"; }
 
-echo "== OPNsense"
-OPN_JSON=$(/usr/local/bin/opnsense-updates --json 2>&1)
-IFS=$'\t' read -r OPN_RESULT OPN_REBOOT OPN_MAJOR OPN_LINE < <(printf '%s' "$OPN_JSON" | python3 -c '
+newest_kernel() { ls -1 /boot/vmlinuz-* | sed 's|^/boot/vmlinuz-||' | sort -V | tail -n 1; }
+net_ok()   { ping -c 1 -W 2 9.9.9.9 >/dev/null 2>&1 && getent hosts deb.debian.org >/dev/null; }
+wait_net() { local end=$(( SECONDS + $1 )); until net_ok; do (( SECONDS >= end )) && return 1; sleep 10; done; }
+tg() {
+  if wait_net 600 && /usr/local/bin/tg-notify "$1"; then log "telegram sent"
+  else log "telegram NOT sent: $1"; fi
+}
+restore_hint() {
+  [[ -n $ARCHIVE ]] || return 0
+  echo "Ripristino di OPNsense (cancella il disco attuale della VM): qm shutdown $VMID --timeout 120; qmrestore $ARCHIVE $VMID --force 1 --storage local-lvm; qm start $VMID"
+}
+fail() {
+  log "STOP: $1"
+  tg "❌ aggiornamento fermato: $1${LOG:+ Log: $LOG}"
+  exit 1
+}
+
+opn_state() {  # sets OPN_RESULT OPN_REBOOT OPN_MAJOR OPN_CUR OPN_NEW OPN_LINE
+  IFS=$'\t' read -r OPN_RESULT OPN_REBOOT OPN_MAJOR OPN_CUR OPN_NEW OPN_LINE < <(
+    /usr/local/bin/opnsense-updates --json 2>&1 | python3 -c '
 import json, sys
 try:
     d = json.load(sys.stdin)
 except ValueError:
     d = {"result": "error", "line": "opnsense-updates: output is not JSON"}
 print("\t".join([d.get("result", "error"), "1" if d.get("needs_reboot") else "0",
-                 d.get("major") or "-", d.get("line") or "-"]))
+                 d.get("major") or "-", d.get("current") or "-", d.get("new") or "-",
+                 d.get("line") or "-"]))
 ')
-case ${OPN_RESULT:-error} in
-  none)         ok "$OPN_LINE" ;;
-  update|major) info "$OPN_LINE" ;;
-  *)            bad "${OPN_LINE:-opnsense-updates failed}" ;;
-esac
-[[ ${OPN_MAJOR:--} != - ]] && info "major $OPN_MAJOR: not in this run (30-day rule comes with the timer)"
+  OPN_RESULT=${OPN_RESULT:-error}; OPN_REBOOT=${OPN_REBOOT:-0}; OPN_MAJOR=${OPN_MAJOR:--}
+  OPN_CUR=${OPN_CUR:--}; OPN_NEW=${OPN_NEW:--}; OPN_LINE=${OPN_LINE:-opnsense-updates failed}
+}
 
-echo "== Proxmox"
-if apt-get update -qq >/dev/null 2>&1; then ok "apt-get update"; else bad "apt-get update failed"; fi
-sim=$(apt-get -s full-upgrade 2>/dev/null)
-n_inst=$(grep -c '^Inst ' <<<"$sim")
-n_remv=$(grep -c '^Remv ' <<<"$sim")
-n_sec=$(grep '^Inst ' <<<"$sim" | grep -c 'Debian-Security')
-kern=$(grep -E '^Inst proxmox-kernel-[0-9]' <<<"$sim" | awk '{print $2}' | xargs)
-(( n_remv > 0 )) && bad "apt wants to REMOVE: $(grep '^Remv ' <<<"$sim" | awk '{print $2}' | xargs)"
-if (( n_inst > 0 )); then info "$n_inst package(s) to upgrade or install, $n_sec from Debian-Security"
-else ok "Proxmox packages up to date"; fi
-REBOOT=0
-[[ -n $kern ]] && { info "new kernel package(s): $kern"; REBOOT=1; }
-running=$(uname -r)
-newest=$(ls -1 /boot/vmlinuz-* | sed 's|^/boot/vmlinuz-||' | sort -V | tail -n 1)
-[[ $newest != "$running" ]] && { info "kernel $newest installed but not running ($running): reboot pending"; REBOOT=1; }
+rotate_protected() {  # keep only the newest KEEP_PROTECTED protected backups made by this script
+  pvesh get /nodes/"$NODE"/storage/$STORAGE/content --vmid $VMID --output-format json 2>/dev/null | python3 -c '
+import json, sys
+mine = [v for v in json.load(sys.stdin)
+        if v.get("protected") and (v.get("notes") or "").startswith("homelab-update:")]
+mine.sort(key=lambda v: v.get("ctime", 0), reverse=True)
+for v in mine[int(sys.argv[1]):]:
+    print(v["volid"])
+' "$KEEP_PROTECTED" | while read -r volid; do
+    pvesh set /nodes/"$NODE"/storage/$STORAGE/content/"$volid" --protected 0 \
+      && log "protection removed: $volid"
+  done
+}
 
+preflight() {
+  local st last size need avail busy sim n_remv
+  echo "== pre-flight checks"
+  st=$(qm status $VMID 2>/dev/null | awk '{print $2}')
+  [[ $st == running ]] && ok "VM $VMID (OPNsense) running" || bad "VM $VMID (OPNsense) status: ${st:-unknown}"
+  ping -c 2 -W 2 9.9.9.9 >/dev/null 2>&1 && ok "ping 9.9.9.9" || bad "no reply from 9.9.9.9"
+  getent hosts deb.debian.org >/dev/null && ok "DNS resolves deb.debian.org" || bad "DNS does not resolve deb.debian.org"
+  if [[ $(pvesm status --storage $STORAGE 2>/dev/null | awk 'NR==2 {print $3}') == active ]]; then
+    ok "storage $STORAGE active"
+    last=$(ls -1t "$DUMP_DIR"/vzdump-qemu-$VMID-*.vma.zst 2>/dev/null | head -n 1)
+    size=0; [[ -n $last ]] && size=$(stat -c %s "$last")
+    need=$(( size * 2 > 2 * 1024**3 ? size * 2 : 2 * 1024**3 ))
+    avail=$(df --output=avail -B1 "$DUMP_DIR" | tail -n 1)
+    if (( avail > need )); then ok "free on $STORAGE: $(( avail / 1024**3 )) GiB (need $(( need / 1024**2 )) MiB)"
+    else bad "free on $STORAGE: $(( avail / 1024**2 )) MiB, need $(( need / 1024**2 )) MiB"; fi
+  else
+    bad "storage $STORAGE not active"
+  fi
+  busy=$(pvesh get /nodes/"$NODE"/tasks --source active --output-format json 2>/dev/null | python3 -c '
+import json, sys
+print(" ".join(t["type"] for t in json.load(sys.stdin) if t.get("type") in ("vzdump", "qmrestore", "vzrestore")))
+') || busy="?"
+  case $busy in
+    "")  ok "no backup or restore running" ;;
+    "?") bad "cannot read the task list (pvesh)" ;;
+    *)   bad "task running: $busy" ;;
+  esac
+
+  echo "== OPNsense"
+  opn_state
+  case $OPN_RESULT in
+    none)         ok "$OPN_LINE" ;;
+    update|major) info "$OPN_LINE" ;;
+    *)            bad "$OPN_LINE" ;;
+  esac
+  [[ $OPN_MAJOR != - ]] && info "major $OPN_MAJOR: not in this run (30-day rule comes with the timer)"
+
+  echo "== Proxmox"
+  if apt-get update -qq >/dev/null 2>&1; then ok "apt-get update"; else bad "apt-get update failed"; fi
+  sim=$(apt-get -s full-upgrade 2>/dev/null)
+  n_inst=$(grep -c '^Inst ' <<<"$sim")
+  n_remv=$(grep -c '^Remv ' <<<"$sim")
+  n_sec=$(grep '^Inst ' <<<"$sim" | grep -c 'Debian-Security')
+  kern=$(grep -E '^Inst proxmox-kernel-[0-9]' <<<"$sim" | awk '{print $2}' | xargs)
+  (( n_remv > 0 )) && bad "apt wants to REMOVE: $(grep '^Remv ' <<<"$sim" | awk '{print $2}' | xargs)"
+  if (( n_inst > 0 )); then info "$n_inst package(s) to upgrade or install, $n_sec from Debian-Security"
+  else ok "Proxmox packages up to date"; fi
+  [[ -n $kern ]] && { info "new kernel package(s): $kern"; REBOOT=1; }
+  [[ $(newest_kernel) != "$(uname -r)" ]] && { info "kernel $(newest_kernel) installed but not running ($(uname -r)): reboot pending"; REBOOT=1; }
+}
+
+plan() {
+  TODO=()
+  if [[ $OPN_RESULT == update ]]; then
+    if (( OPN_REBOOT )); then TODO+=("OPNsense minor update, then OPNsense reboots (internet down ~1 min)")
+    else TODO+=("OPNsense minor update"); fi
+  fi
+  (( n_inst > 0 )) && TODO+=("Proxmox: apt full-upgrade, $n_inst package(s)")
+  (( REBOOT )) && TODO+=("Proxmox reboot for the new kernel (internet down ~1 min)")
+  (( ${#TODO[@]} > 0 )) && TODO=("backup of VM $VMID to $STORAGE (protected), verified with zstd -t" "${TODO[@]}")
+}
+
+final_report() {  # uses START OPN_FROM OPN_TO PKGS ARCHIVE
+  local mins=$(( ( $(date +%s) - START + 59 ) / 60 )) m
+  m="✅ aggiornamento finito in $mins min:"
+  if [[ -n $OPN_TO ]]; then m+=" OPNsense $OPN_FROM → $OPN_TO;"; else m+=" OPNsense invariato ($OPN_FROM);"; fi
+  (( PKGS > 0 )) && m+=" Proxmox $PKGS pacchetti;"
+  m+=" kernel $(uname -r); backup $(basename "$ARCHIVE")"
+  tg "$m"
+}
+
+run_update() {
+  local s out rc note end prev i newest
+  START=$(date +%s); OPN_FROM=$OPN_CUR; OPN_TO=""; PKGS=$n_inst
+  s="🔧 aggiornamento partito:"
+  if [[ $OPN_RESULT == update ]]; then
+    s+=" OPNsense $OPN_CUR → $OPN_NEW"; (( OPN_REBOOT )) && s+=" (con riavvio)"; s+=";"
+  fi
+  (( n_inst > 0 )) && s+=" Proxmox $n_inst pacchetti ($n_sec di sicurezza);"
+  (( REBOOT )) && s+=" riavvio di Proxmox previsto;"
+  tg "${s%;}"
+
+  log "== backup of VM $VMID"
+  note="homelab-update: before the update of $(date +%F), OPNsense $OPN_CUR"
+  out=$(vzdump $VMID --storage $STORAGE --mode snapshot --compress zstd --protected 1 --notes-template "$note" 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -n 4
+  ARCHIVE=$(grep -oE "$DUMP_DIR/vzdump-qemu-$VMID-[0-9_-]+\.vma\.zst" <<<"$out" | tail -n 1)
+  [[ $rc -eq 0 && -n $ARCHIVE && -f $ARCHIVE ]] || fail "backup della VM $VMID non riuscito, niente aggiornato."
+  zstd -q -t "$ARCHIVE" || fail "backup $(basename "$ARCHIVE") non integro, niente aggiornato."
+  log "backup ok: $ARCHIVE"
+  rotate_protected
+
+  if [[ $OPN_RESULT == update ]]; then
+    log "== OPNsense update"
+    out=$(/usr/local/bin/opnsense-updates --run update 2>&1); rc=$?
+    printf '%s\n' "$out"
+    case $rc in
+      0) log "OPNsense finished without reboot" ;;
+      3) log "OPNsense is rebooting: waiting for it to go down (max 5 min)"
+         end=$(( SECONDS + 300 ))
+         while ping -c 1 -W 1 $MGMT_IP >/dev/null 2>&1 && (( SECONDS < end )); do sleep 2; done ;;
+      *) fail "aggiornamento di OPNsense non riuscito ($(head -n 1 <<<"$out")). Proxmox non toccato. $(restore_hint)" ;;
+    esac
+    log "waiting for internet (max 15 min)"
+    wait_net 900 || fail "internet non tornato 15 min dopo l'aggiornamento di OPNsense. Proxmox non toccato. $(restore_hint)"
+    prev=$OPN_CUR
+    for i in $(seq 1 30); do opn_state; [[ $OPN_RESULT != error ]] && break; sleep 10; done
+    [[ $OPN_RESULT != error ]] || fail "l'API di OPNsense non risponde dopo l'aggiornamento ($OPN_LINE). Proxmox non toccato. $(restore_hint)"
+    [[ $OPN_CUR != "$prev" ]] || fail "la versione di OPNsense non è cambiata ($prev). Proxmox non toccato. $(restore_hint)"
+    [[ $(qm status $VMID 2>/dev/null | awk '{print $2}') == running ]] || fail "VM $VMID non in esecuzione dopo l'aggiornamento. $(restore_hint)"
+    OPN_TO=$OPN_CUR
+    log "OPNsense now $OPN_TO, internet ok"
+    [[ $OPN_RESULT == update ]] && log "note: OPNsense reports more updates: $OPN_LINE"
+  fi
+
+  if (( n_inst > 0 )); then
+    log "== Proxmox full-upgrade"
+    DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::=--force-confdef \
+      -o Dpkg::Options::=--force-confold full-upgrade \
+      || fail "apt full-upgrade non riuscito: niente riavvio, controlla il log."
+    [[ -z $(dpkg --audit 2>&1) ]] || fail "dpkg --audit segnala pacchetti non configurati: niente riavvio, controlla il log."
+    log "apt full-upgrade ok"
+  fi
+
+  newest=$(newest_kernel)
+  if [[ $newest != "$(uname -r)" ]]; then
+    printf 'START=%q\nOPN_FROM=%q\nOPN_TO=%q\nPKGS=%q\nARCHIVE=%q\n' \
+      "$START" "$OPN_FROM" "$OPN_TO" "$PKGS" "$ARCHIVE" > "$PENDING"
+    tg "🔄 riavvio di Proxmox per il kernel $newest: internet giù circa 1 minuto. Al ritorno lancia homelab-update --verify."
+    log "rebooting into $newest"; sync
+    systemctl reboot
+    exit 0
+  fi
+  final_report
+}
+
+verify() {
+  local newest failed
+  echo "== verify"
+  if wait_net 600; then ok "internet (ping and DNS)"; else bad "no internet after 10 min"; fi
+  [[ $(qm status $VMID 2>/dev/null | awk '{print $2}') == running ]] && ok "VM $VMID running" || bad "VM $VMID not running"
+  opn_state
+  [[ $OPN_RESULT != error ]] && ok "OPNsense API: $OPN_LINE" || bad "OPNsense API: $OPN_LINE"
+  newest=$(newest_kernel)
+  [[ $newest == "$(uname -r)" ]] && ok "running the newest kernel $(uname -r)" || bad "kernel $newest installed, $(uname -r) running"
+  failed=$(systemctl list-units --failed --plain --no-legend --no-pager | awk '{print $1}' | xargs)
+  [[ -z $failed ]] && ok "no failed units" || bad "failed units: $failed"
+  [[ -f $PENDING ]] || { echo "no pending run: nothing to report"; return $FAIL; }
+  # shellcheck source=/dev/null
+  . "$PENDING"; rm -f "$PENDING"
+  if (( FAIL )); then tg "⚠️ controllo dopo il riavvio: $(IFS=';'; echo "${PROBLEMS[*]}"). Log: $LOG"
+  else final_report; fi
+  return $FAIL
+}
+
+if [[ $MODE == verify ]]; then verify; exit $?; fi
+preflight
 echo "== plan"
-if (( FAIL )); then echo "  BLOCKED: fix the [FAIL] items first. Nothing would be done."; exit 1; fi
-todo=()
-if [[ $OPN_RESULT == update ]]; then
-  if (( OPN_REBOOT )); then todo+=("OPNsense minor update, then OPNsense reboots (internet down ~1 min)")
-  else todo+=("OPNsense minor update"); fi
+(( FAIL )) && { echo "  BLOCKED: fix the [FAIL] items first. Nothing done."; exit 1; }
+plan
+(( ${#TODO[@]} == 0 )) && { echo "  nothing to update"; exit 0; }
+i=1; for t in "${TODO[@]}"; do echo "  $i. $t"; i=$(( i + 1 )); done
+[[ $MODE == dry ]] && { echo "dry run: nothing changed"; exit 0; }
+if (( ! YES )); then
+  read -r -p "Proceed? [y/N] " ans || ans=""
+  [[ $ans == [yY] ]] || { echo "aborted: nothing changed"; exit 0; }
 fi
-(( n_inst > 0 )) && todo+=("Proxmox: apt full-upgrade, $n_inst package(s)")
-(( REBOOT )) && todo+=("Proxmox reboot for the new kernel (internet down ~1 min)")
-if (( ${#todo[@]} == 0 )); then echo "  nothing to update"; exit 0; fi
-todo=("backup of VM $VMID to $STORAGE (protected), verified with zstd -t" "${todo[@]}")
-i=1; for t in "${todo[@]}"; do echo "  $i. $t"; i=$(( i + 1 )); done
-echo "dry run: nothing changed"
+run_update
