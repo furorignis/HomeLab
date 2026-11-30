@@ -1,0 +1,14 @@
+[Unit]
+Description=Verify the system after a homelab-update reboot and send the report
+# Runs only when homelab-update rebooted the host and left its note.
+ConditionPathExists=/var/lib/homelab-update/verify-pending
+Wants=network-online.target
+After=network-online.target pve-guests.service
+
+[Service]
+# simple, not oneshot: --verify may wait up to 10 min for internet and must not hold the boot
+Type=simple
+ExecStart=/usr/local/bin/homelab-update --verify
+
+[Install]
+WantedBy=multi-user.target

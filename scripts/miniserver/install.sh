@@ -48,7 +48,7 @@ fi
   || echo "warning: /etc/homelab/telegram.env missing (see env/telegram.env.example)" >&2
 
 systemctl daemon-reload
-systemctl enable homelab-boot-notify.service   # runs at the next boot only
+systemctl enable homelab-boot-notify.service homelab-update-verify.service   # run at boot only
 systemctl enable --now homelab-check.timer homelab-weekly.timer
 if [[ -f /etc/homelab/opnsense.env ]]; then
   systemctl enable --now opnsense-check.timer
