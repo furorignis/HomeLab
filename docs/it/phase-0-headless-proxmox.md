@@ -2,6 +2,8 @@
 
 *Ottobre 2026 · Proxmox VE 9.2 · [English version](../en/phase-0-headless-proxmox.md)*
 
+*Gli aggiornamenti dell'host e del router (passo 0.8) hanno una pagina a parte: [Aggiornamenti automatici](phase-0-unattended-updates.md).*
+
 **In breve** – Un host Proxmox VE gestito solo dalla mia postazione (interfaccia web e SSH), con SSH solo a chiave, firmware impostato per funzionare senza nessuno davanti e una procedura di emergenza provata prima che qualcosa ne dipendesse. In seguito l'host è diventato il router di casa, e "deve ripartire da solo" ha smesso di essere un optional.
 
 ## Obiettivo

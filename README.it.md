@@ -39,6 +39,7 @@ Hardware: AMD Ryzen 5 9600X, 32 GB di RAM, NVMe da 256 GB (sistema e guest), HDD
 | Fase | Argomento | Stato | Write-up |
 |---|---|---|---|
 | 0 | Host Proxmox senza monitor | ✅ fatta | [IT](docs/it/phase-0-headless-proxmox.md) · [EN](docs/en/phase-0-headless-proxmox.md) |
+| 0.8 | Aggiornamenti automatici: router e host | ✅ fatta | [EN](docs/en/phase-0-unattended-updates.md) · [IT](docs/it/phase-0-unattended-updates.md) |
 | 1 | Backup | ✅ fatta | [IT](docs/it/phase-1-backups.md) · [EN](docs/en/phase-1-backups.md) |
 | 2 | OPNsense in laboratorio | ✅ fatta | [IT](docs/it/phase-2-opnsense-lab.md) · [EN](docs/en/phase-2-opnsense-lab.md) |
 | 3 | Il passaggio: OPNsense diventa il router di casa | ✅ fatta | [IT](docs/it/phase-3-cutover.md) · [EN](docs/en/phase-3-cutover.md) |
@@ -67,6 +68,8 @@ L'ordine è voluto: prima un host gestibile e recuperabile, poi la rete, poi i s
 | Troubleshooting di rete: TTL, ARP, MTU, DHCP | [Fase 3](docs/it/phase-3-cutover.md) |
 | Sicurezza del DNS: filtro, prevenzione dell'aggiramento del resolver, diagnosi dai log | [Fase 4](docs/it/phase-4-dns-filter.md) |
 | Gestione delle modifiche e piani di rientro | [Fase 2](docs/it/phase-2-opnsense-lab.md), [Fase 3](docs/it/phase-3-cutover.md) |
+| Gestione delle patch e aggiornamenti automatici: controlli preliminari, backup prima della modifica, verifica dopo il riavvio | [Fase 0.8](docs/it/phase-0-unattended-updates.md) |
+| Gestione delle vulnerabilità: pkg audit, aggiornamenti di sicurezza Debian | [Fase 0.8](docs/it/phase-0-unattended-updates.md) |
 | Monitoraggio e avvisi: Bash, Python, systemd | [scripts/miniserver](scripts/miniserver/) |
 | Script sicuri: segreti fuori dagli argomenti, accesso API con privilegi minimi | [scripts/miniserver](scripts/miniserver/) e la sua storia dei commit |
 | Gestione dei segreti in Git | [Politica sui segreti](docs/it/secrets-policy.md), [hook pre-commit](.githooks/pre-commit) |
