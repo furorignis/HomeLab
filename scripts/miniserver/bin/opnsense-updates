@@ -5,16 +5,19 @@
   opnsense-updates --json         one JSON object for scripts (homelab-update)
   opnsense-updates --run update   install minor updates and follow them
   opnsense-updates --run upgrade  major upgrade (homelab-update decides when)
+  opnsense-updates --audit [--json]  known vulnerabilities of installed packages (pkg audit)
 
 The API user has only the "System: Firmware" privilege; its key lives in
 /etc/homelab/opnsense-update.env (OPN_KEY, OPN_SECRET), never in arguments.
 
 Exit codes: check: 0 = up to date, 2 = updates available, 1 = check failed.
             --run: 0 = finished without reboot, 3 = OPNsense is rebooting, 1 = failed.
+            --audit: 0 = no known vulnerabilities, 2 = vulnerable packages, 1 = failed.
 """
 import base64
 import json
 import os
+import re
 import ssl
 import sys
 import time
@@ -181,6 +184,40 @@ def run(action):
     return 1, f"OPNsense: {action} non finito entro {RUN_WAIT // 60} min\n{tail}"
 
 
+def audit():
+    """Run the firmware audit (pkg audit -F on OPNsense) and return a summary dict."""
+    try:
+        call, state = client()
+    except RuntimeError as e:
+        return {"result": "error", "line": f"OPNsense: {e}"}
+    try:
+        call("audit", post=True)
+        deadline = time.monotonic() + WAIT
+        time.sleep(3)  # let the background audit start before polling
+        while True:
+            st = call("upgradestatus")
+            if st.get("status") == "done":
+                break
+            if time.monotonic() > deadline:
+                return {"result": "error", "line": f"OPNsense: audit non finito entro {WAIT} s"}
+            time.sleep(3)
+    except Exception as e:
+        return {"result": "error", "line": f"OPNsense: audit non riuscito ({api_error(e, state)})"}
+    log = st.get("log") or ""
+    m = re.search(r"(\d+) problem\(s\) in (\d+) (?:installed )?package\(s\) found", log)
+    if not m:
+        # Unknown output must never read as "no problems".
+        tail = " | ".join(log.strip().splitlines()[-3:])
+        return {"result": "error", "line": f"OPNsense: esito dell'audit non riconosciuto ({tail[:150]})"}
+    problems, npkg = int(m.group(1)), int(m.group(2))
+    names = sorted(set(re.findall(r"^(\S+) is vulnerable:", log, re.M)))
+    if problems == 0:
+        return {"result": "ok", "problems": 0, "packages": [],
+                "line": "OPNsense: nessuna vulnerabilità nota (pkg audit)"}
+    return {"result": "vulnerable", "problems": problems, "packages": names,
+            "line": f"OPNsense: {problems} vulnerabilità note in {npkg} pacchetti ({', '.join(names)[:200]})"}
+
+
 def main():
     args = sys.argv[1:]
     if args[:1] == ["--run"]:
@@ -190,6 +227,10 @@ def main():
         code, text = run(args[1])
         print(text)
         return code
+    if "--audit" in args:
+        info = audit()
+        print(json.dumps(info, ensure_ascii=False) if "--json" in args else info["line"])
+        return {"ok": 0, "vulnerable": 2}.get(info["result"], 1)
     # result: none | update (minor available, maybe a major too) | major (only a major) | error
     info = check()
     if "--json" in args:
