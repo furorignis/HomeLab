@@ -1,0 +1,85 @@
+#!/bin/bash
+# homelab-security-check: daily security check (guide 0.8, level 2, piece 5).
+#   Proxmox:  pending upgrades from Debian-Security.
+#   OPNsense: pkg audit (opnsense-updates --audit) and, when vulnerable,
+#             whether an update is available.
+# Telegram only when something changes; state in /var/lib/homelab-security-check.
+# The state is saved only after a successful send, so a failed send is retried.
+# Skips the run while homelab-update holds its lock: an audit would replace the
+# firmware log that homelab-update is following.
+# Telegram messages in Italian, terminal in English.
+set -u -o pipefail
+umask 077
+
+STATE=/var/lib/homelab-security-check
+LOCK=/run/homelab-update.lock
+
+[[ $EUID -eq 0 ]] || { echo "must run as root"; exit 1; }
+exec 9>"$LOCK"
+flock -n 9 || { echo "homelab-update running: skipped"; exit 0; }
+install -d -m 700 "$STATE"
+
+report() {  # report <key> <value> <message>: send <message> when <value> changed
+  local key=$1 value=$2 msg=$3 old=""
+  [[ -f $STATE/$key ]] && old=$(<"$STATE/$key")
+  if [[ $value == "$old" ]]; then echo "  $key: unchanged"; return; fi
+  if [[ -z $msg ]] || /usr/local/bin/tg-notify "$msg"; then
+    printf '%s' "$value" > "$STATE/$key"
+    echo "  $key: changed${msg:+, telegram sent}"
+  else
+    echo "  $key: changed, telegram NOT sent (retry next run)"
+  fi
+}
+
+echo "== Proxmox"
+if apt-get update -qq >/dev/null 2>&1; then
+  sec=$(apt-get -s full-upgrade 2>/dev/null | awk '/^Inst / && /Debian-Security/ {print $2}' | sort | xargs)
+  n=$(wc -w <<<"$sec")
+  echo "  Debian-Security upgrades pending: $n ${sec}"
+  if [[ -n $sec ]]; then
+    msg="🛡️ Proxmox: $n aggiornamenti di sicurezza in attesa (${sec:0:200}). Li installa l'aggiornamento di domenica alle 07:00; per farlo prima: homelab-update"
+  else
+    msg="✅ Proxmox: aggiornamenti di sicurezza installati"
+  fi
+  report proxmox "$sec" "$msg"
+  report proxmox-error "" ""
+else
+  echo "  apt-get update failed"
+  report proxmox-error "apt" "⚠️ controllo di sicurezza: apt-get update non riuscito su Proxmox"
+fi
+
+echo "== OPNsense"
+IFS=$'\t' read -r ares apkgs aline < <(/usr/local/bin/opnsense-updates --audit --json 2>&1 | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except ValueError:
+    d = {"result": "error", "line": "opnsense-updates: output is not JSON"}
+print("\t".join([d.get("result", "error"), " ".join(d.get("packages") or []) or "-", d.get("line") or "-"]))
+')
+echo "  audit: ${ares:-error}: ${aline:-}"
+case ${ares:-error} in
+  ok)
+    report opnsense "" "✅ OPNsense: nessuna vulnerabilità nota (pkg audit)"
+    report opnsense-error "" "" ;;
+  vulnerable)
+    IFS=$'\t' read -r ures ucur unew < <(/usr/local/bin/opnsense-updates --json 2>&1 | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except ValueError:
+    d = {}
+print("\t".join([d.get("result", "error"), d.get("current") or "-", d.get("new") or "-"]))
+')
+    if [[ $ures == update ]]; then
+      fix=yes
+      msg="🛡️ $aline. C'è un aggiornamento (OPNsense $ucur → $unew), che di solito le corregge: consigliato lanciare homelab-update prima di domenica."
+    else
+      fix=no
+      msg="🛡️ $aline. Nessun aggiornamento disponibile per ora: niente da fare, lo installerà l'aggiornamento della domenica appena esce."
+    fi
+    report opnsense "$apkgs|fix=$fix" "$msg"
+    report opnsense-error "" "" ;;
+  *)
+    report opnsense-error "audit" "⚠️ controllo di sicurezza di OPNsense non riuscito: ${aline:-errore sconosciuto}" ;;
+esac
