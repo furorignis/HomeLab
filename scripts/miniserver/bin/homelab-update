@@ -4,10 +4,17 @@
 # -> Proxmox full-upgrade -> reboot only for a new kernel.
 #   homelab-update            checks, plan, confirmation, run
 #   homelab-update --dry-run  checks and plan only, nothing changed
-#   homelab-update --yes      run without the confirmation (systemd-run, timer)
+#   homelab-update --yes      run without the confirmation (systemd-run)
+#   homelab-update --auto     unattended run (homelab-update-auto.timer): like
+#                             --yes, plus Telegram when blocked; silent when
+#                             there is nothing to update
+#   homelab-update --major    allow a pending OPNsense major version now
 #   homelab-update --verify   health check; sends the final report of a run
 #                             that ended with a reboot (at boot:
 #                             homelab-update-verify.service)
+# OPNsense major versions: automatic only MAJOR_DAYS after first seen, and only
+# when no minor update is pending. Proxmox major releases are never done here:
+# they need a repository change, not a full-upgrade.
 # Nothing is rolled back automatically: on a problem it stops, logs and reports.
 # Telegram messages in Italian, terminal and log in English.
 set -u -o pipefail
@@ -19,22 +26,30 @@ DUMP_DIR=/mnt/hdd/dump
 LOCK=/run/homelab-update.lock
 STATE_DIR=/var/lib/homelab-update
 PENDING=$STATE_DIR/verify-pending
+MAJOR_SEEN=$STATE_DIR/major-seen  # "<major version> <epoch when first seen>"
+MAJOR_DAYS=30      # wait before an automatic OPNsense major upgrade
 LOG_DIR=/var/log/homelab-update
+LOG_DAYS=365       # older logs are deleted
 KEEP_PROTECTED=2   # backups protected by this script that stay protected
 MGMT_IP=10.99.0.1  # OPNsense on the isolated MGMT bridge
 NODE=$(hostname -s)
 
-usage() { echo "usage: homelab-update [--dry-run | --verify | --yes]"; exit 2; }
-MODE=run; YES=0
+usage() { echo "usage: homelab-update [--dry-run] [--yes | --auto] [--major] | --verify"; exit 2; }
+MODE=run; YES=0; AUTO=0; FORCE_MAJOR=0
 for a in "$@"; do
   case $a in
     --dry-run) MODE=dry ;;
     --verify)  MODE=verify ;;
     --yes)     YES=1 ;;
+    --auto)    AUTO=1; YES=1 ;;
+    --major)   FORCE_MAJOR=1 ;;
     -h|--help) usage ;;
     *) echo "unknown option: $a"; usage ;;
   esac
 done
+# Test hook, honoured only with --dry-run: pretend this OPNsense major version exists.
+FAKE_MAJOR=""
+[[ $MODE == dry ]] && FAKE_MAJOR=${HOMELAB_UPDATE_FAKE_MAJOR:-}
 [[ $EUID -eq 0 ]] || { echo "must run as root"; exit 1; }
 
 exec 9>"$LOCK"
@@ -43,12 +58,14 @@ flock -n 9 || { echo "another homelab-update is running"; exit 1; }
 install -d -m 700 "$STATE_DIR" "$LOG_DIR"
 LOG=""
 if [[ $MODE != dry ]]; then
-  LOG=$LOG_DIR/$(date +%F_%H%M%S)-$MODE.log
+  find "$LOG_DIR" -name '*.log' -mtime +$LOG_DAYS -delete
+  suffix=$MODE; (( AUTO )) && suffix=auto
+  LOG=$LOG_DIR/$(date +%F_%H%M%S)-$suffix.log
   exec > >(tee -a "$LOG") 2>&1
 fi
 
 FAIL=0; PROBLEMS=()
-n_inst=0; n_sec=0; kern=""; REBOOT=0; ARCHIVE=""; TODO=()
+n_inst=0; n_sec=0; kern=""; REBOOT=0; ARCHIVE=""; TODO=(); MAJOR_DUE=0; OPN_ACTION=""
 ok()   { printf '  [ok]   %s\n' "$*"; }
 bad()  { printf '  [FAIL] %s\n' "$*"; FAIL=1; PROBLEMS+=("$*"); }
 info() { printf '  [info] %s\n' "$*"; }
@@ -85,6 +102,31 @@ print("\t".join([d.get("result", "error"), "1" if d.get("needs_reboot") else "0"
 ')
   OPN_RESULT=${OPN_RESULT:-error}; OPN_REBOOT=${OPN_REBOOT:-0}; OPN_MAJOR=${OPN_MAJOR:--}
   OPN_CUR=${OPN_CUR:--}; OPN_NEW=${OPN_NEW:--}; OPN_LINE=${OPN_LINE:-opnsense-updates failed}
+}
+
+major_rule() {  # sets MAJOR_DUE; records when a major version was first seen
+  local ver="" seen="" due
+  MAJOR_DUE=0
+  [[ $OPN_RESULT == error ]] && return  # unknown: keep the record as it is
+  if [[ $OPN_MAJOR == - ]]; then
+    [[ $MODE != dry ]] && rm -f "$MAJOR_SEEN"
+    return
+  fi
+  { read -r ver seen < "$MAJOR_SEEN"; } 2>/dev/null
+  if [[ $ver != "$OPN_MAJOR" || ! $seen =~ ^[0-9]+$ ]]; then
+    seen=$(date +%s)
+    if [[ $MODE != dry ]]; then
+      echo "$OPN_MAJOR $seen" > "$MAJOR_SEEN"
+      tg "📌 OPNsense: versione maggiore $OPN_MAJOR disponibile. Aggiornamento automatico dal $(date -d @$(( seen + MAJOR_DAYS * 86400 )) +%d/%m), oppure prima a mano con homelab-update --major."
+    fi
+  fi
+  due=$(( seen + MAJOR_DAYS * 86400 ))
+  if (( FORCE_MAJOR || $(date +%s) >= due )); then
+    MAJOR_DUE=1
+    info "major $OPN_MAJOR: due (first seen $(date -d @$seen +%F)$( (( FORCE_MAJOR )) && echo ', --major'))"
+  else
+    info "major $OPN_MAJOR: automatic from $(date -d @$due +%F) (first seen $(date -d @$seen +%F)), or now with --major"
+  fi
 }
 
 rotate_protected() {  # keep only the newest KEEP_PROTECTED protected backups made by this script
@@ -131,12 +173,13 @@ print(" ".join(t["type"] for t in json.load(sys.stdin) if t.get("type") in ("vzd
 
   echo "== OPNsense"
   opn_state
+  if [[ -n $FAKE_MAJOR ]]; then OPN_MAJOR=$FAKE_MAJOR; info "test: pretending OPNsense major $FAKE_MAJOR is available"; fi
   case $OPN_RESULT in
     none)         ok "$OPN_LINE" ;;
     update|major) info "$OPN_LINE" ;;
     *)            bad "$OPN_LINE" ;;
   esac
-  [[ $OPN_MAJOR != - ]] && info "major $OPN_MAJOR: not in this run (30-day rule comes with the timer)"
+  major_rule
 
   echo "== Proxmox"
   if apt-get update -qq >/dev/null 2>&1; then ok "apt-get update"; else bad "apt-get update failed"; fi
@@ -153,10 +196,15 @@ print(" ".join(t["type"] for t in json.load(sys.stdin) if t.get("type") in ("vzd
 }
 
 plan() {
-  TODO=()
+  TODO=(); OPN_ACTION=""
   if [[ $OPN_RESULT == update ]]; then
+    OPN_ACTION=update
     if (( OPN_REBOOT )); then TODO+=("OPNsense minor update, then OPNsense reboots (internet down ~1 min)")
     else TODO+=("OPNsense minor update"); fi
+    (( MAJOR_DUE )) && info "major $OPN_MAJOR: after the minor update, in a later run"
+  elif (( MAJOR_DUE )); then
+    OPN_ACTION=upgrade
+    TODO+=("OPNsense major upgrade $OPN_CUR -> $OPN_MAJOR, then OPNsense reboots (internet down, maybe several minutes)")
   fi
   (( n_inst > 0 )) && TODO+=("Proxmox: apt full-upgrade, $n_inst package(s)")
   (( REBOOT )) && TODO+=("Proxmox reboot for the new kernel (internet down ~1 min)")
@@ -173,12 +221,13 @@ final_report() {  # uses START OPN_FROM OPN_TO PKGS ARCHIVE
 }
 
 run_update() {
-  local s out rc note end prev i newest
+  local s out rc note end prev i newest net_wait
   START=$(date +%s); OPN_FROM=$OPN_CUR; OPN_TO=""; PKGS=$n_inst
-  s="🔧 aggiornamento partito:"
-  if [[ $OPN_RESULT == update ]]; then
-    s+=" OPNsense $OPN_CUR → $OPN_NEW"; (( OPN_REBOOT )) && s+=" (con riavvio)"; s+=";"
-  fi
+  s="🔧 aggiornamento$( (( AUTO )) && echo ' automatico') partito:"
+  case $OPN_ACTION in
+    update)  s+=" OPNsense $OPN_CUR → $OPN_NEW"; (( OPN_REBOOT )) && s+=" (con riavvio)"; s+=";" ;;
+    upgrade) s+=" OPNsense $OPN_CUR → $OPN_MAJOR (versione maggiore, internet giù anche qualche minuto);" ;;
+  esac
   (( n_inst > 0 )) && s+=" Proxmox $n_inst pacchetti ($n_sec di sicurezza);"
   (( REBOOT )) && s+=" riavvio di Proxmox previsto;"
   tg "${s%;}"
@@ -193,9 +242,10 @@ run_update() {
   log "backup ok: $ARCHIVE"
   rotate_protected
 
-  if [[ $OPN_RESULT == update ]]; then
-    log "== OPNsense update"
-    out=$(/usr/local/bin/opnsense-updates --run update 2>&1); rc=$?
+  if [[ -n $OPN_ACTION ]]; then
+    net_wait=900; [[ $OPN_ACTION == upgrade ]] && net_wait=1800
+    log "== OPNsense $OPN_ACTION"
+    out=$(/usr/local/bin/opnsense-updates --run $OPN_ACTION 2>&1); rc=$?
     printf '%s\n' "$out"
     case $rc in
       0) log "OPNsense finished without reboot" ;;
@@ -204,14 +254,15 @@ run_update() {
          while ping -c 1 -W 1 $MGMT_IP >/dev/null 2>&1 && (( SECONDS < end )); do sleep 2; done ;;
       *) fail "aggiornamento di OPNsense non riuscito ($(head -n 1 <<<"$out")). Proxmox non toccato. $(restore_hint)" ;;
     esac
-    log "waiting for internet (max 15 min)"
-    wait_net 900 || fail "internet non tornato 15 min dopo l'aggiornamento di OPNsense. Proxmox non toccato. $(restore_hint)"
+    log "waiting for internet (max $(( net_wait / 60 )) min)"
+    wait_net $net_wait || fail "internet non tornato $(( net_wait / 60 )) min dopo l'aggiornamento di OPNsense. Proxmox non toccato. $(restore_hint)"
     prev=$OPN_CUR
-    for i in $(seq 1 30); do opn_state; [[ $OPN_RESULT != error ]] && break; sleep 10; done
+    for i in $(seq 1 60); do opn_state; [[ $OPN_RESULT != error ]] && break; sleep 10; done
     [[ $OPN_RESULT != error ]] || fail "l'API di OPNsense non risponde dopo l'aggiornamento ($OPN_LINE). Proxmox non toccato. $(restore_hint)"
     [[ $OPN_CUR != "$prev" ]] || fail "la versione di OPNsense non è cambiata ($prev). Proxmox non toccato. $(restore_hint)"
     [[ $(qm status $VMID 2>/dev/null | awk '{print $2}') == running ]] || fail "VM $VMID non in esecuzione dopo l'aggiornamento. $(restore_hint)"
     OPN_TO=$OPN_CUR
+    [[ $OPN_ACTION == upgrade ]] && rm -f "$MAJOR_SEEN"
     log "OPNsense now $OPN_TO, internet ok"
     [[ $OPN_RESULT == update ]] && log "note: OPNsense reports more updates: $OPN_LINE"
   fi
@@ -259,7 +310,11 @@ verify() {
 if [[ $MODE == verify ]]; then verify; exit $?; fi
 preflight
 echo "== plan"
-(( FAIL )) && { echo "  BLOCKED: fix the [FAIL] items first. Nothing done."; exit 1; }
+if (( FAIL )); then
+  echo "  BLOCKED: fix the [FAIL] items first. Nothing done."
+  (( AUTO )) && tg "⏸️ aggiornamento automatico non partito: $(IFS=';'; echo "${PROBLEMS[*]}")"
+  exit 1
+fi
 plan
 (( ${#TODO[@]} == 0 )) && { echo "  nothing to update"; exit 0; }
 i=1; for t in "${TODO[@]}"; do echo "  $i. $t"; i=$(( i + 1 )); done
