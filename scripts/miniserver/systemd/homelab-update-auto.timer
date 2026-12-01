@@ -1,0 +1,11 @@
+[Unit]
+Description=Sunday 07:00 unattended homelab update
+
+[Timer]
+OnCalendar=Sun *-*-* 07:00:00
+# No catch-up: if the server was off at 07:00, wait for the next Sunday
+# instead of updating at an unpredictable time.
+Persistent=false
+
+[Install]
+WantedBy=timers.target

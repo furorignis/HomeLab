@@ -1,0 +1,8 @@
+[Unit]
+Description=Unattended homelab update (homelab-update --auto)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/homelab-update --auto
