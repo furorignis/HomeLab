@@ -49,7 +49,7 @@ fi
 
 systemctl daemon-reload
 systemctl enable homelab-boot-notify.service homelab-update-verify.service   # run at boot only
-systemctl enable --now homelab-check.timer homelab-weekly.timer homelab-update-auto.timer
+systemctl enable --now homelab-check.timer homelab-weekly.timer homelab-update-auto.timer homelab-security-check.timer
 if [[ -f /etc/homelab/opnsense.env ]]; then
   systemctl enable --now opnsense-check.timer
 else

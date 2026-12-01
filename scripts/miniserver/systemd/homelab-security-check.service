@@ -1,0 +1,8 @@
+[Unit]
+Description=Daily security check: Debian-Security on Proxmox, pkg audit on OPNsense
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/homelab-security-check

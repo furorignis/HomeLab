@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily security check at 17:27
+
+[Timer]
+OnCalendar=*-*-* 17:27:00
+# Only reads: catching up after downtime is harmless.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
