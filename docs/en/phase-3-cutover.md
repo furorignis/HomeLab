@@ -1,6 +1,6 @@
 # Phase 3 – Cut-over: OPNsense becomes the home router
 
-*24–25 October 2026, restore test 9 November 2026 · [Versione italiana](../it/phase-3-cutover.md)*
+*24–25 October 2026, restore test 9 November 2026, alert fix 3 December 2026 · [Versione italiana](../it/phase-3-cutover.md)*
 
 **TL;DR** – The fibre line moved from the old router to OPNsense in one afternoon, one unknown at a time, with the old router left untouched as the way back. Everything was then verified (DHCP, DNS, MTU, Wi-Fi, a full reboot), the router got real gateway monitoring and Telegram alerts through a least-privilege API user, and its configuration was backed up encrypted. Two weeks later the router VM was restored in place from a fresh backup: the house was offline for under two minutes.
 
@@ -65,7 +65,7 @@ flowchart LR
 
 ## After the cut-over
 
-- **Router alerts on Telegram** (`opnsense-check`, see [`scripts/miniserver/`](../../scripts/miniserver/)): VM stopped, API silent, PPPoE down, gateway down or degraded, public IP changed. Outages are reported with their duration as soon as internet is back.
+- **Router alerts on Telegram** (`opnsense-check`, see [`scripts/miniserver/`](../../scripts/miniserver/)): VM stopped, API silent, PPPoE down, gateway down or degraded, public IP changed. As soon as internet is back, an outage is reported with a window for its start and for its end, and its duration as a range (see below).
 - **Backups:** OPNsense configuration exported **encrypted**, and the old unencrypted lab export, with the PPPoE credentials in clear, deleted; access-point configuration exported; a *protected* VM backup as a fixed restore point; a second copy of these files on the host's backup disk, verified with SHA-256.
 - **Runbook** extended to the router: no internet, DNS only, DHCP, PPPoE, broken configuration, VM restore, VM lost with no usable backup, access point reset. After a reset it would come back as a router with DHCP on `.1`, OPNsense's address: unplug it first.
 
@@ -82,6 +82,7 @@ Phase 2 had restored the router VM only to a copy that was never started, becaus
 |---|---|
 | Router shut down | 22:44:21 |
 | VM restored and started | 22:44:46 (restore about 20 s) |
+| Host back on internet (recovery alert sent) | by 22:45:37 |
 | Internet back on the workstation | about 22:46 |
 
 The configuration differed only in `vmgenid`, regenerated on restore; passthrough mappings, autostart order and the serial console were identical. DNS filtering, DHCP leases and the PPPoE session came back by themselves, because they all live on the VM's disk. The SSH session to the host never dropped: management really is outside the router's path.
@@ -90,11 +91,11 @@ The configuration differed only in `vmgenid`, regenerated on restore; passthroug
 
 - **`qmrestore --force` deletes the old disks before writing the new ones.** With a corrupted archive there would be no VM left, so the runbook now says: check the archive first, and keep a second backup to fall back on.
 - **The backup does not freeze the filesystem** (no guest agent in OPNsense): it is the equivalent of pulling the power. The restore proves that is enough for this VM.
-- **The outage alert under-reported the outage**: Telegram said 1 min 4 s, the real outage was about 1 min 45 s. The journal shows why: the start is recorded at the first failed check, up to a minute late, and recovery is declared when OPNsense reports its WAN up, which may be before the LAN is forwarding again. The fix is planned in `opnsense-check`: report the start as a range and confirm recovery from the host's own internet access.
+- **The alert looked wrong, but the weaker measurement was mine.** Telegram said 1 min 4 s, and I first compared it with "about 1 min 45 s" seen from the workstation. Rereading the journal on 3 December told another story: the first failing check started within about 15 s of the shutdown, and the recovery alert went out during the check that ended at 22:45:37, so the host was back on internet by then: at most about 1 min 16 s. The 1 min 45 s came from watching the workstation minute by minute.
+- **The alert was still imprecise by design.** With one check a minute the start could be up to about a minute late, and so could the end; a failed Telegram send also moved the end forward on every retry. Fixed in `opnsense-check` (3 December 2026): the start is a window between the last passing and the first failing check; during an outage the host checks every 10 s; the outage ends only when the host itself reaches internet over HTTPS; the end is saved before Telegram is tried; the duration is a range. Tested before and after with a simulated outage on a temporary state directory, including the case where OPNsense looks fine but internet does not work.
 
 ## Still open
 
-- **Alert durations**: the `opnsense-check` fix described above.
 - **IPv6** (own phase) and **VPN** (Phase 5): the public IP is dynamic, so DDNS comes with the VPN. DNS filtering is done: [Phase 4](phase-4-dns-filter.md).
 
 ## Skills

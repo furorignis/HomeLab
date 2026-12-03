@@ -1,6 +1,6 @@
 # Fase 3 – Il passaggio: OPNsense diventa il router di casa
 
-*24–25 ottobre 2026, prova di ripristino 9 novembre 2026 · [English version](../en/phase-3-cutover.md)*
+*24–25 ottobre 2026, prova di ripristino 9 novembre 2026, correzione degli avvisi 3 dicembre 2026 · [English version](../en/phase-3-cutover.md)*
 
 **In breve** – La linea in fibra è passata dal vecchio router a OPNsense in un pomeriggio, un'incognita alla volta, lasciando intatto il vecchio router come via di ritorno. Poi è stato verificato tutto (DHCP, DNS, MTU, Wi-Fi, un riavvio completo), il router ha avuto un vero monitoraggio del gateway e avvisi su Telegram tramite un utente API con privilegi minimi, e la sua configurazione è stata salvata cifrata. Due settimane dopo la VM del router è stata ripristinata sul posto da un backup appena fatto: la casa è rimasta senza internet per meno di due minuti.
 
@@ -65,7 +65,7 @@ flowchart LR
 
 ## Dopo il passaggio
 
-- **Avvisi del router su Telegram** (`opnsense-check`, vedi [`scripts/miniserver/`](../../scripts/miniserver/)): VM ferma, API muta, PPPoE giù, gateway giù o degradato, IP pubblico cambiato. Le interruzioni arrivano con la loro durata appena internet torna.
+- **Avvisi del router su Telegram** (`opnsense-check`, vedi [`scripts/miniserver/`](../../scripts/miniserver/)): VM ferma, API muta, PPPoE giù, gateway giù o degradato, IP pubblico cambiato. Appena internet torna, un'interruzione arriva con una finestra per l'inizio e una per la fine, e la durata come intervallo (vedi sotto).
 - **Backup:** configurazione di OPNsense esportata **cifrata**, e cancellato il vecchio export di laboratorio non cifrato, con le credenziali PPPoE in chiaro; configurazione dell'access point esportata; un backup della VM *protetto* come punto di ripristino fisso; una seconda copia di questi file sul disco dei backup dell'host, verificata con SHA-256.
 - **Procedura di emergenza** estesa al router: niente internet, solo DNS, DHCP, PPPoE, configurazione rotta, ripristino della VM, VM persa senza backup utilizzabile, reset dell'access point. Dopo un reset tornerebbe router con DHCP su `.1`, l'indirizzo di OPNsense: va scollegato prima.
 
@@ -82,6 +82,7 @@ Nella Fase 2 la VM del router era stata ripristinata solo su una copia mai avvia
 |---|---|
 | Router spento | 22:44:21 |
 | VM ripristinata e avviata | 22:44:46 (ripristino circa 20 s) |
+| Host di nuovo su internet (avviso di rientro inviato) | entro le 22:45:37 |
 | Internet di nuovo sulla postazione | circa 22:46 |
 
 La configurazione è cambiata solo in `vmgenid`, rigenerato al ripristino; mapping delle schede passate alla VM, ordine di avvio e console seriale sono identici. Filtro DNS, lease DHCP e sessione PPPoE sono tornati da soli, perché stanno tutti nel disco della VM. La sessione SSH verso l'host non è mai caduta: la gestione è davvero fuori dal percorso del router.
@@ -90,11 +91,11 @@ La configurazione è cambiata solo in `vmgenid`, rigenerato al ripristino; mappi
 
 - **`qmrestore --force` cancella i dischi vecchi prima di scrivere quelli nuovi.** Con un archivio rovinato non resterebbe nessuna VM, quindi ora la procedura di emergenza dice: controllare prima l'archivio e tenere un secondo backup di riserva.
 - **Il backup non congela il filesystem** (OPNsense non ha il guest agent): equivale a staccare la corrente. Il ripristino dimostra che per questa VM basta.
-- **L'avviso di interruzione ha sottostimato l'interruzione**: Telegram diceva 1 min 4 s, quella vera è stata di circa 1 min 45 s. Il journal spiega perché: l'inizio viene registrato al primo controllo fallito, fino a un minuto dopo, e il rientro viene dichiarato quando OPNsense dice che la WAN è su, che può essere prima che la LAN torni a inoltrare il traffico. La correzione è prevista in `opnsense-check`: riportare l'inizio come intervallo e confermare il rientro dall'accesso a internet dell'host stesso.
+- **L'avviso sembrava sbagliato, ma la misura più debole era la mia.** Telegram diceva 1 min 4 s, e all'inizio l'avevo confrontato con "circa 1 min 45 s" visti dalla postazione. Rileggendo il journal il 3 dicembre è venuta fuori un'altra storia: il primo controllo fallito è partito entro circa 15 s dallo spegnimento, e l'avviso di rientro è partito durante il controllo finito alle 22:45:37, quindi a quell'ora l'host era già su internet: al massimo circa 1 min 16 s. L'1 min 45 s veniva dal guardare la postazione minuto per minuto.
+- **L'avviso restava comunque impreciso per come era fatto.** Con un controllo al minuto l'inizio poteva arrivare fino a circa un minuto in ritardo, e la fine anche; in più un invio a Telegram non riuscito spostava la fine in avanti a ogni tentativo. Corretto in `opnsense-check` (3 dicembre 2026): l'inizio è una finestra tra l'ultimo controllo riuscito e il primo fallito; durante un'interruzione l'host ricontrolla ogni 10 s; l'interruzione finisce solo quando l'host stesso raggiunge internet in HTTPS; la fine si salva prima di provare Telegram; la durata è un intervallo. Provato prima e dopo con un'interruzione simulata su una cartella di stato temporanea, compreso il caso in cui OPNsense sembra a posto ma internet non funziona.
 
 ## Ancora aperto
 
-- **Durata negli avvisi**: la correzione di `opnsense-check` descritta sopra.
 - **IPv6** (fase dedicata) e **VPN** (Fase 5): l'IP pubblico è dinamico, quindi il DDNS arriverà con la VPN. Il filtro DNS è fatto: [Fase 4](phase-4-dns-filter.md).
 
 ## Competenze
