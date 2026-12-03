@@ -22,7 +22,8 @@ host as root, from `/usr/local/bin` and systemd units.
 ## Design choices
 
 - **Alerts on state changes only.** Each open problem is a file in the state directory: one ⚠️ when it appears, one ✅ when it clears, nothing in between. The state is updated only after Telegram has accepted the message, so a failed send is retried on the next run.
-- **Outages survive the loss of internet.** When the router is down the host cannot reach Telegram: `opnsense-check` saves the start time at once and, as soon as it can, sends cause, time window and duration.
+- **Outages survive the loss of internet.** When the router is down the host cannot reach Telegram: `opnsense-check` saves the outage at once and, as soon as it can, sends cause, time windows and duration.
+- **Honest outage times.** A check runs every minute, so the start is only known to lie between the last check that passed and the first that failed: the alert reports that window, not a single time. While the outage lasts the run checks again every 10 s. It ends only when OPNsense looks fine *and* the host itself reaches internet over HTTPS (DNS through Unbound, then `deb.debian.org` or `download.proxmox.com`, sites the host already uses for updates). The end is saved before Telegram is tried, so a failed send does not stretch the duration, which is reported as a range.
 - **Secrets stay in `/etc/homelab/`.** Bot token, chat ID and the OPNsense API keys live in `*.env` files (mode 600) on the host; this repository only has empty examples. Credentials reach `curl` through a config on stdin (`-K -`), never as arguments, so they do not show up in the process list; `opnsense-updates` keeps them inside Python (`urllib`) and starts no other process with them.
 - **Least privilege for the router API.** A dedicated OPNsense user with only the two privileges the checks need, reached over an isolated management bridge (`vmbr1`) with no physical port.
 - **No public IP on disk.** Only its SHA-256 hash is stored to detect changes; messages never contain it.
@@ -84,7 +85,8 @@ ssh miniserver 'tail -n +1 -F "$(ls -1t /var/log/homelab-update/*-run.log | head
 Each change in the history was tested on the host before and after. Checks that can be repeated:
 
 - **Outage simulation**, without touching the router or the real state:
-  `t=$(mktemp -d); OPNSENSE_CHECK_STATE=$t OPNSENSE_CHECK_VMID=999 opnsense-check` reports a stopped VM and sends a real alert; `OPNSENSE_CHECK_STATE=$t opnsense-check` then sends the recovery with its duration. Remove `$t` afterwards.
+  `t=$(mktemp -d); OPNSENSE_CHECK_STATE=$t opnsense-check` records a passing check; `OPNSENSE_CHECK_STATE=$t OPNSENSE_CHECK_VMID=999 OPNSENSE_CHECK_MAX_RUN=1 opnsense-check` reports a stopped VM and sends a real alert with the start window; `OPNSENSE_CHECK_STATE=$t opnsense-check` then sends the recovery with start and end windows and the duration range. Remove `$t` afterwards.
+- **Router fine, internet not:** during an open simulated outage, `OPNSENSE_CHECK_STATE=$t OPNSENSE_CHECK_PROBE=https://192.0.2.1 OPNSENSE_CHECK_MAX_RUN=1 opnsense-check` must keep the outage open (`192.0.2.1` is a documentation address that never answers).
 - **Failed unit:** `systemd-run --unit=test-fail --property=Type=oneshot /bin/false`, run `homelab-check` (alert), then `systemctl reset-failed test-fail.service` and run it again (recovery).
 - **Secrets out of the process list:** put a wrapper named `curl` first in `PATH` that checks its own arguments for the token and then calls the real `curl`.
 - **Blocked update:** unmount the backup storage and run `homelab-update --auto`: it stops, reports the reason on Telegram and changes nothing. Mount it again.

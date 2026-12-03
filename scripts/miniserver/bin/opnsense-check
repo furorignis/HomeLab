@@ -1,19 +1,30 @@
 #!/usr/bin/env python3
 # OPNsense check, every minute (opnsense-check.timer); Telegram alerts via tg-notify:
-# - outage (VM stopped, API silent, PPPoE without IP, gateway down): the start time is
-#   saved even if the alert cannot be sent, and the recovery message reports the duration;
+# - outage (VM stopped, API silent, PPPoE without IP, gateway down): saved on disk even if
+#   the alert cannot be sent. While it lasts the run checks again every 10 s; it ends only
+#   when OPNsense looks fine AND the host itself reaches internet over HTTPS. Start and end
+#   are reported as windows between two checks, the duration as a range;
 # - PPPoE reconnection: public IP changed (only its SHA-256 hash is stored on disk);
 # - gateway degraded according to dpinger: alert only on state changes.
 # Telegram messages are in Italian on purpose; everything else is in English.
 # Tests: OPNSENSE_CHECK_STATE and OPNSENSE_CHECK_VMID override the state directory and
-# the VM ID (a VM that does not exist simulates an outage without touching the router).
+# the VM ID (a VM that does not exist simulates an outage without touching the router);
+# OPNSENSE_CHECK_PROBE overrides the internet probe URLs (an unreachable address
+# simulates "OPNsense looks fine, internet does not work"); OPNSENSE_CHECK_MAX_RUN=1
+# limits a run to a single check while an outage is open.
 import hashlib, json, os, subprocess, time
 
 STATE = os.environ.get('OPNSENSE_CHECK_STATE', '/var/lib/opnsense-check')
 VMID = os.environ.get('OPNSENSE_CHECK_VMID', '100')
+# Sites the host already contacts for its updates: no new third party
+PROBES = os.environ.get('OPNSENSE_CHECK_PROBE',
+                        'https://deb.debian.org https://download.proxmox.com').split()
 ENV = '/etc/homelab/opnsense.env'
 API = 'https://10.99.0.1/api'   # MGMT network (isolated vmbr1 bridge), self-signed certificate: curl -k
 GW, WAN = 'WAN_PPPOE', 'wan'
+FAST = 10           # seconds between checks while an outage is open
+MAX_RUN = int(os.environ.get('OPNSENSE_CHECK_MAX_RUN', '600'))   # then the run exits and the timer starts the next one
+RETRY_ALERT = 60    # seconds between attempts to send the outage alert
 
 def run(cmd, inp=None):
     return subprocess.run(cmd, input=inp, capture_output=True, text=True, timeout=30)
@@ -32,15 +43,38 @@ def cred():
         d[k.strip()] = v
     return d
 
-def api(path, c):
+def api(path, c, timeout):
     # credentials passed on stdin (-K -): they never appear in ps
-    r = run(['curl', '-skf', '-m', '10', '-K', '-', f'{API}/{path}'],
+    r = run(['curl', '-skf', '-m', str(timeout), '-K', '-', f'{API}/{path}'],
             inp=f'user = "{c["OPN_KEY"]}:{c["OPN_SECRET"]}"\n')
     try: return json.loads(r.stdout) if r.returncode == 0 else None
     except ValueError: return None
 
+def internet():
+    # DNS through Unbound, TCP and TLS: any HTTP answer from one of the sites is enough
+    return any(run(['curl', '-s', '-o', '/dev/null', '-I', '-m', '5', u]).returncode == 0
+               for u in PROBES)
+
 def rows(d):
     return d if isinstance(d, list) else (d.get('items') or d.get('rows') or [])
+
+def check(timeout):
+    # returns (cause, gateway, wan): cause is None when OPNsense looks fine
+    if 'status: running' not in run(['qm', 'status', VMID]).stdout:
+        return 'VM OPNsense non in esecuzione', None, None
+    c = cred()
+    gws, ifs = api('routes/gateway/status', c, timeout), api('interfaces/overview/interfacesInfo', c, timeout)
+    if gws is None or ifs is None:
+        return "l'API di OPNsense non risponde", None, None
+    gw = next((g for g in rows(gws) if g.get('name') == GW), None)
+    wan = next((i for i in rows(ifs) if i.get('identifier') == WAN), None)
+    if gw is None or wan is None:
+        return f'{GW} o interfaccia {WAN} assenti nella risposta API', gw, wan
+    if wan.get('status') != 'up' or not wan.get('addr4'):
+        return 'PPPoE non connesso', gw, wan
+    if gw.get('status') in ('down', 'force_down'):
+        return f"gateway WAN giù ({gw.get('status_translated')})", gw, wan
+    return None, gw, wan
 
 def load(name):
     try:
@@ -55,64 +89,80 @@ def drop(name):
     try: os.remove(f'{STATE}/{name}')
     except FileNotFoundError: pass
 
-def fmt_time(t): return time.strftime('%H:%M del %d/%m', time.localtime(t))
+def hms(t): return time.strftime('%H:%M:%S', time.localtime(t))
+def day(t): return time.strftime('%d/%m', time.localtime(t))
 
-def fmt_period(a, b):
-    # Telegram text (Italian): same day "dalle 01:15 alle 01:18 del 25/10", otherwise full dates
-    if time.strftime('%d/%m', time.localtime(a)) == time.strftime('%d/%m', time.localtime(b)):
-        return f"dalle {time.strftime('%H:%M', time.localtime(a))} alle {fmt_time(b)}"
-    return f'dalle {fmt_time(a)} alle {fmt_time(b)}'
+def fmt_window(a, b, with_day=True):
+    # Telegram text (Italian): "tra le 22:43:32 e le 22:44:33 del 09/11"; a is None when
+    # there was no successful check before (new host, state directory emptied)
+    end = f' del {day(b)}' if with_day else ''
+    if a is None: return f'entro le {hms(b)}{end}'
+    if day(a) != day(b): return f'tra le {hms(a)} del {day(a)} e le {hms(b)} del {day(b)}'
+    return f'tra le {hms(a)} e le {hms(b)}{end}'
 
 def fmt_duration(s):
     s = int(s); h, r = divmod(s, 3600); m, s = divmod(r, 60)
     return f'{h} h {m} min' if h else (f'{m} min {s} s' if m else f'{s} s')
 
-os.makedirs(STATE, exist_ok=True)
-now, cause, gw, wan = time.time(), None, None, None
-if 'status: running' not in run(['qm', 'status', VMID]).stdout:
-    cause = 'VM OPNsense non in esecuzione'
-else:
-    c = cred()
-    gws, ifs = api('routes/gateway/status', c), api('interfaces/overview/interfacesInfo', c)
-    if gws is None or ifs is None:
-        cause = "l'API di OPNsense non risponde"
-    else:
-        gw = next((g for g in rows(gws) if g.get('name') == GW), None)
-        wan = next((i for i in rows(ifs) if i.get('identifier') == WAN), None)
-        if gw is None or wan is None:
-            cause = f'{GW} o interfaccia {WAN} assenti nella risposta API'
-        elif wan.get('status') != 'up' or not wan.get('addr4'):
-            cause = 'PPPoE non connesso'
-        elif gw.get('status') in ('down', 'force_down'):
-            cause = f"gateway WAN giù ({gw.get('status_translated')})"
+def recovery_msg(o):
+    # start between the last check that passed and the first that failed,
+    # end between the last check that failed and the first that passed
+    a, b, c, d = o['after'], o['start'], o['last_fail'], o['end']
+    same_day = day(a if a is not None else b) == day(d)
+    msg = (f"✅ rientrato: {o['cause']}. Inizio {fmt_window(a, b, not same_day)}, "
+           f"fine {fmt_window(c, d)}: durata ")
+    if a is None: return msg + f'almeno {fmt_duration(c - b)}'
+    return msg + f'tra {fmt_duration(c - b)} e {fmt_duration(d - a)}'
 
+os.makedirs(STATE, exist_ok=True)
+began, last_try = time.monotonic(), None
 outage = load('outage')
-if cause:
-    if outage is None:
-        outage = {'start': now, 'cause': cause, 'notified': False}
+if outage is not None:   # state written by the previous version (start only)
+    outage.setdefault('after', None); outage.setdefault('last_fail', outage['start'])
+while True:
+    open_ = outage is not None and outage.get('end') is None
+    cause, gw, wan = check(5 if open_ else 10)
+    if cause is None and open_ and not internet():
+        cause = outage['cause']   # OPNsense looks fine but the host is still offline
+    now = time.time()
+    if cause is None:
+        break
+    if not open_:
+        # a recovery still waiting for Telegram is replaced by the new outage (rare)
+        outage = {'cause': cause, 'after': load('last-ok'), 'start': now, 'notified': False}
+    outage['last_fail'] = now
+    save('outage', outage)
+    if not outage['notified'] and (last_try is None or time.monotonic() - last_try >= RETRY_ALERT):
+        last_try = time.monotonic()
+        if notify(f"⚠️ {outage['cause']} (iniziata {fmt_window(outage['after'], outage['start'])})"):
+            outage['notified'] = True
+            save('outage', outage)
+    print('OUTAGE:', outage['cause'], 'since', hms(outage['start']), flush=True)
+    if time.monotonic() - began + FAST > MAX_RUN:
+        raise SystemExit(0)
+    time.sleep(FAST)
+
+save('last-ok', now)
+ip_hash = hashlib.sha256(wan['addr4'].encode()).hexdigest()
+old_hash = load('wan-ip')
+ip_changed = old_hash is not None and old_hash != ip_hash
+if outage is not None:
+    if outage.get('end') is None:
+        outage['end'] = now   # saved before sending: a failed send does not move the end
         save('outage', outage)
-    if not outage['notified'] and notify(f"⚠️ {outage['cause']} (dalle {fmt_time(outage['start'])})"):
-        outage['notified'] = True
-        save('outage', outage)
-    print('OUTAGE:', outage['cause'], 'since', fmt_time(outage['start']))
-else:
-    ip_hash = hashlib.sha256(wan['addr4'].encode()).hexdigest()
-    old_hash = load('wan-ip')
-    ip_changed = old_hash is not None and old_hash != ip_hash
-    if outage is not None:
-        msg = f"✅ rientrato: {outage['cause']}, {fmt_period(outage['start'], now)} ({fmt_duration(now - outage['start'])})"
-        if ip_changed: msg += '; IP pubblico cambiato'
-        if notify(msg):
-            drop('outage'); save('wan-ip', ip_hash)
-    elif ip_changed:
-        if notify('🔄 riconnessione PPPoE: IP pubblico cambiato'): save('wan-ip', ip_hash)
-    elif old_hash is None:
-        save('wan-ip', ip_hash)
-    degraded_now = gw.get('status') != 'none'
-    degraded = load('degraded')
-    if degraded_now and degraded is None:
-        txt = f"gateway WAN degradato: {gw.get('status_translated')}, RTT {gw.get('delay')}, perdita {gw.get('loss')}"
-        if notify('⚠️ ' + txt): save('degraded', txt)
-    elif not degraded_now and degraded is not None:
-        if notify('✅ rientrato: ' + degraded): drop('degraded')
-    print(f"ok: gateway {gw.get('status_translated')}, RTT {gw.get('delay')}, loss {gw.get('loss')}, WAN {wan.get('status')}")
+    msg = recovery_msg(outage)
+    if ip_changed: msg += '; IP pubblico cambiato'
+    if notify(msg):
+        drop('outage'); save('wan-ip', ip_hash)
+elif ip_changed:
+    if notify('🔄 riconnessione PPPoE: IP pubblico cambiato'): save('wan-ip', ip_hash)
+elif old_hash is None:
+    save('wan-ip', ip_hash)
+degraded_now = gw.get('status') != 'none'
+degraded = load('degraded')
+if degraded_now and degraded is None:
+    txt = f"gateway WAN degradato: {gw.get('status_translated')}, RTT {gw.get('delay')}, perdita {gw.get('loss')}"
+    if notify('⚠️ ' + txt): save('degraded', txt)
+elif not degraded_now and degraded is not None:
+    if notify('✅ rientrato: ' + degraded): drop('degraded')
+print(f"ok: gateway {gw.get('status_translated')}, RTT {gw.get('delay')}, loss {gw.get('loss')}, WAN {wan.get('status')}")
