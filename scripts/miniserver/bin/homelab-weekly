@@ -6,6 +6,18 @@ OPN=$(/usr/local/bin/opnsense-updates 2>&1 | tail -n 1)
 KERN=$(uname -r)
 UP=$(uptime -p | sed 's/^up //')
 STO=$(pvesm status 2>/dev/null | awk 'NR>1 {printf "  %s: %s (%s)\n", $1, $3, $7}')
+if mountpoint -q /mnt/hdd-mega && [[ -d /mnt/hdd-mega/nas ]]; then
+  NAS="NAS: usati $(du -sh /mnt/hdd-mega/nas 2>/dev/null | cut -f1); $(df -B1 --output=avail,size,pcent /mnt/hdd-mega | awk 'NR==2 {gsub(/ /, "", $3); printf "liberi su hdd-mega %.0f GiB su %.0f (%s)", $1/2^30, $2/2^30, $3}')"
+else
+  NAS="NAS: hdd-mega NON montato"
+fi
+CTS=$(pvesh get "/nodes/$(hostname -s)/lxc" --output-format json 2>/dev/null | python3 -c 'import sys, json
+for c in sorted(json.load(sys.stdin), key=lambda c: int(c["vmid"])):
+    if c.get("status") == "running" and c.get("maxdisk"):
+        s = "disco %.0f%%" % (100 * c["disk"] / c["maxdisk"])
+    else:
+        s = c.get("status", "?")
+    print("  %s %s: %s" % (c["vmid"], c.get("name", ""), s))' 2>/dev/null)
 POOL=$(lvs --noheadings --separator ' ' -o lv_name,data_percent,metadata_percent pve 2>/dev/null | awk '$1=="data" {printf "  thin pool: dati %.0f%%, metadati %.0f%%\n", $2, $3}')
 TEMPS=$(for d in $(smartctl --scan | awk '{print $1}'); do
   j=$(smartctl -j -H -A -n standby "$d" 2>/dev/null)
@@ -23,6 +35,9 @@ $OPN
 storage:
 $STO
 $POOL
+$NAS
+container:
+${CTS:-  nessuno}
 dischi:
 $TEMPS
 servizi in errore:
