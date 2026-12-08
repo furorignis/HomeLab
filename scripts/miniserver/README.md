@@ -9,9 +9,9 @@ host as root, from `/usr/local/bin` and systemd units.
 | Component | Trigger | Purpose |
 |---|---|---|
 | `tg-notify` | called by the others | Sends `[hostname] message` to a Telegram bot. |
-| `homelab-check` | `homelab-check.timer`, every 5 min | Proxmox storage state and usage, LVM thin pool, SMART, disk temperatures, failed systemd units. |
+| `homelab-check` | `homelab-check.timer`, every 5 min | Proxmox storage state and usage, root disk of running containers, LVM thin pool, SMART, disk temperatures, failed systemd units. |
 | `opnsense-check` | `opnsense-check.timer`, every minute | Router VM running, OPNsense API, PPPoE session, WAN gateway status from dpinger, public IP changes. |
-| `homelab-weekly` | `homelab-weekly.timer`, Mondays 09:00 | Summary: uptime, kernel, pending Proxmox and OPNsense updates, storage, disks, failed units. |
+| `homelab-weekly` | `homelab-weekly.timer`, Mondays 09:00 | Summary: uptime, kernel, pending Proxmox and OPNsense updates, storage, NAS usage and free space, container disks, disks, failed units. |
 | `homelab-boot-notify` | `homelab-boot-notify.service`, at boot | Boot notice, with how long internet took to come back. |
 | `ssh-login-notify` | PAM (`pam_exec`) | Notice for every SSH login: user and source address. |
 | `opnsense-updates` | called by the others | OPNsense firmware through its API: check for updates (`--json` for scripts), run an update or a major upgrade (`--run`), security audit with `pkg audit` (`--audit`). |
@@ -22,6 +22,7 @@ host as root, from `/usr/local/bin` and systemd units.
 ## Design choices
 
 - **Alerts on state changes only.** Each open problem is a file in the state directory: one ⚠️ when it appears, one ✅ when it clears, nothing in between. The state is updated only after Telegram has accepted the message, so a failed send is retried on the next run.
+- **Two levels for disk space, with a margin.** Storages and container root disks alert at 85 % (⚠️) and again at 95 % (🔴, act now); messages give the free space in GiB and what the storage holds. An open alert clears only 2 points below its threshold, so usage hovering around it does not send an alert every five minutes.
 - **Outages survive the loss of internet.** When the router is down the host cannot reach Telegram: `opnsense-check` saves the outage at once and, as soon as it can, sends cause, time windows and duration.
 - **Honest outage times.** A check runs every minute, so the start is only known to lie between the last check that passed and the first that failed: the alert reports that window, not a single time. While the outage lasts the run checks again every 10 s. It ends only when OPNsense looks fine *and* the host itself reaches internet over HTTPS (DNS through Unbound, then `deb.debian.org` or `download.proxmox.com`, sites the host already uses for updates). The end is saved before Telegram is tried, so a failed send does not stretch the duration, which is reported as a range.
 - **Secrets stay in `/etc/homelab/`.** Bot token, chat ID and the OPNsense API keys live in `*.env` files (mode 600) on the host; this repository only has empty examples. Credentials reach `curl` through a config on stdin (`-K -`), never as arguments, so they do not show up in the process list; `opnsense-updates` keeps them inside Python (`urllib`) and starts no other process with them.
@@ -87,6 +88,7 @@ Each change in the history was tested on the host before and after. Checks that 
 - **Outage simulation**, without touching the router or the real state:
   `t=$(mktemp -d); OPNSENSE_CHECK_STATE=$t opnsense-check` records a passing check; `OPNSENSE_CHECK_STATE=$t OPNSENSE_CHECK_VMID=999 OPNSENSE_CHECK_MAX_RUN=1 opnsense-check` reports a stopped VM and sends a real alert with the start window; `OPNSENSE_CHECK_STATE=$t opnsense-check` then sends the recovery with start and end windows and the duration range. Remove `$t` afterwards.
 - **Router fine, internet not:** during an open simulated outage, `OPNSENSE_CHECK_STATE=$t OPNSENSE_CHECK_PROBE=https://192.0.2.1 OPNSENSE_CHECK_MAX_RUN=1 opnsense-check` must keep the outage open (`192.0.2.1` is a documentation address that never answers).
+- **Space alerts**, without filling a disk or touching the real state: `t=$(mktemp -d)`, then `HOMELAB_CHECK_STATE=$t HOMELAB_CHECK_WARN_PCT=<w> HOMELAB_CHECK_CRIT_PCT=<c> homelab-check` with thresholds just below the current usage of a storage or container (⚠️ and 🔴), the same run again (no duplicates), thresholds raised by 1 point (still open: margin), then above usage + 2 (✅). Remove `$t` afterwards.
 - **Failed unit:** `systemd-run --unit=test-fail --property=Type=oneshot /bin/false`, run `homelab-check` (alert), then `systemctl reset-failed test-fail.service` and run it again (recovery).
 - **Secrets out of the process list:** put a wrapper named `curl` first in `PATH` that checks its own arguments for the token and then calls the real `curl`.
 - **Blocked update:** unmount the backup storage and run `homelab-update --auto`: it stops, reports the reason on Telegram and changes nothing. Mount it again.
