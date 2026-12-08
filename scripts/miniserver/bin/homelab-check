@@ -1,18 +1,40 @@
 #!/usr/bin/env python3
 # Periodic host health checks. Telegram alerts only on state changes (⚠️ new problem,
 # ✅ recovered); open problems are kept as files in /var/lib/homelab-check.
-import json, os, subprocess
-STATE = '/var/lib/homelab-check'
-WARN_PCT = 85
+import json, os, socket, subprocess
+STATE = os.environ.get('HOMELAB_CHECK_STATE', '/var/lib/homelab-check')
+# Space thresholds (%); the environment overrides are for tests only.
+WARN_PCT = float(os.environ.get('HOMELAB_CHECK_WARN_PCT', 85))
+CRIT_PCT = float(os.environ.get('HOMELAB_CHECK_CRIT_PCT', 95))
+CLEAR_MARGIN = 2  # an open space alert clears only below threshold - margin (no flapping)
 TEMP_MAX = {'nvme': 70, 'default': 55}
+# What each storage holds, shown in space alerts
+STORAGE_LABEL = {'hdd': 'backup', 'hdd-mega': 'dati del NAS'}
 
 def run(cmd):
     return subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+
+os.makedirs(STATE, exist_ok=True)
+existing = set(os.listdir(STATE))  # problems already reported
 
 problems, ok = {}, set()
 def check(key, bad):
     if bad: problems[key] = bad
     else: ok.add(key)
+
+def gib(n):
+    v = n / 2**30
+    return (f'{v:.1f}' if v < 10 else f'{v:.0f}').replace('.', ',') + ' GiB'
+
+def al(pct):  # Italian elision: "all'87%", "al 90%"
+    n = round(pct)
+    return "all'" if n in (1, 8, 11) or 80 <= n <= 89 else 'al '
+
+def space(key, what, pct, free):
+    # Two levels; an open alert stays open until usage drops CLEAR_MARGIN points below its threshold.
+    for k, lim, tag in ((key, WARN_PCT, ''), (key + '-critico', CRIT_PCT, ' (critico)')):
+        bad = pct >= lim or (k in existing and pct >= lim - CLEAR_MARGIN)
+        check(k, f'{what} pieno {al(pct)}{pct:.0f}%{tag}: liberi {gib(free)}' if bad else None)
 
 # Proxmox storage
 r = run(['pvesm', 'status'])
@@ -26,8 +48,19 @@ else:
         name, status = f[0], f[2]
         check(f'storage-{name}-stato', None if status == 'active' else f'storage {name} NON attivo (stato: {status})')
         if status == 'active':
-            pct = float(f[6].rstrip('%'))
-            check(f'storage-{name}-spazio', f'storage {name} pieno al {pct:.0f}%' if pct >= WARN_PCT else None)
+            label = f' ({STORAGE_LABEL[name]})' if name in STORAGE_LABEL else ''
+            space(f'storage-{name}-spazio', f'storage {name}{label}', float(f[6].rstrip('%')), int(f[5]) * 1024)
+
+# Root disk of each running container (VMs are left out: without a guest agent
+# Proxmox does not see the space inside them)
+r = run(['pvesh', 'get', f'/nodes/{socket.gethostname().split(".")[0]}/lxc', '--output-format', 'json'])
+try: cts = json.loads(r.stdout) if r.returncode == 0 else None
+except ValueError: cts = None
+check('pvesh-lxc', None if cts is not None else 'elenco dei container non leggibile (pvesh)')
+for c in cts or []:
+    if c.get('status') == 'running' and c.get('maxdisk'):
+        space(f'ct-{c["vmid"]}-spazio', f'disco del container {c["vmid"]} ({c.get("name", "")})',
+              100 * c['disk'] / c['maxdisk'], c['maxdisk'] - c['disk'])
 
 # NVMe thin pool
 r = run(['lvs', '--noheadings', '--separator', ',', '-o', 'lv_name,data_percent,metadata_percent', 'pve'])
@@ -65,13 +98,11 @@ if units_ok:
 def notify(msg):
     return subprocess.run(['/usr/local/bin/tg-notify', msg]).returncode == 0
 
-os.makedirs(STATE, exist_ok=True)
-existing = set(os.listdir(STATE))
 if units_ok:  # a unit that recovered is no longer listed at all
     ok |= {k for k in existing if k.startswith('unit-') and k not in problems}
 for k, msg in problems.items():
     print('PROBLEM', k, '-', msg)
-    if k not in existing and notify('⚠️ ' + msg):
+    if k not in existing and notify(('🔴 ' if k.endswith('-critico') else '⚠️ ') + msg):
         open(f'{STATE}/{k}', 'w').write(msg)
 for k in existing & ok:
     old = open(f'{STATE}/{k}').read()
